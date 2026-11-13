@@ -614,9 +614,8 @@ class ExportREMesh(Operator, ExportHelper):
 		row2 = layout.row()
 		#row2.enabled = hasREToolbox
 		row2.prop(self,"preserveSharpEdges")
-		layout.prop(self, "weldSeamNormals")
-
 		layout.prop(self, "rotate90")
+		layout.prop(self, "weldSeamNormals")
 		layout.prop(self, "useBlenderMaterialName")
 		layout.prop(self, "preserveBoneMatrices")
 		layout.prop(self, "exportBoundingBoxes")
