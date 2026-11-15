@@ -2,6 +2,7 @@ import base64
 import bpy
 import bmesh
 import json
+import math
 import time
 import numpy as np
 from .file_re_mesh import SIX_WEIGHT_MESH_FILE_VERSIONS, validatePragmataSourceIndices
@@ -70,9 +71,15 @@ def triangulateMesh(mesh):
 
 
 def bounding_sphere_ritter(points):
-	"""Ritter's bounding sphere algorithm, fully vectorized with NumPy.
+	"""Ritter's bounding sphere algorithm.
 	Input: points as (N, 3) numpy array.
 	Returns: (center_tuple, radius).
+
+	Every point must be measured against the center the previous point moved it to.
+	Measuring a whole batch against the pass's starting center makes the center
+	extrapolate away from the mesh once the radius outgrows a stale distance, and the
+	radius then runs away: it returned spheres hundreds of times the mesh size, and on
+	large meshes the radius overflowed the float32 header field on export.
 	"""
 	pts = np.asarray(points, dtype=np.float64)
 	n = len(pts)
@@ -81,50 +88,30 @@ def bounding_sphere_ritter(points):
 
 	# Initial guess: x = first point, y = farthest from x, z = farthest from y
 	x = pts[0]
-	# Vectorized farthest-point search
-	dists_y = np.sum((pts - x) ** 2, axis=1)
-	y = pts[np.argmax(dists_y)]
-	dists_z = np.sum((pts - y) ** 2, axis=1)
-	z = pts[np.argmax(dists_z)]
+	y = pts[np.argmax(np.sum((pts - x) ** 2, axis=1))]
+	z = pts[np.argmax(np.sum((pts - y) ** 2, axis=1))]
 
-	center = (y + z) / 2.0
-	radius = np.sqrt(np.sum((y - z) ** 2)) / 2.0
+	centerX = (y[0] + z[0]) / 2.0
+	centerY = (y[1] + z[1]) / 2.0
+	centerZ = (y[2] + z[2]) / 2.0
+	radius = math.sqrt((y[0] - z[0]) ** 2 + (y[1] - z[1]) ** 2 + (y[2] - z[2]) ** 2) / 2.0
 
-	# Ritter iteration: vectorized per-pass (batch of points that exceed radius)
-	# Process in batches to avoid O(n) Python loop while keeping intermediate arrays small
-	# Strategy: compute all distances, find expanding points, update center/radius
-	remaining = np.arange(n)
-	while len(remaining) > 0:
-		d = np.sqrt(np.sum((pts[remaining] - center) ** 2, axis=1))
-		exceed_mask = d > radius
-		if not np.any(exceed_mask):
-			break
-		exceed_idx = remaining[exceed_mask]
-		d_exceed = d[exceed_mask]
-		# Process expanding points sequentially (Ritter requires iterative updates)
-		# but use vectorized arithmetic per point
-		for i, idx in enumerate(exceed_idx):
-			p = pts[idx]
-			di = d_exceed[i]
-			radius = 0.5 * (radius + di)
-			old_to_new = di - radius
-			center = (center * radius + old_to_new * p) / di
-		# Re-filter remaining points (shrunk after sequential updates)
-		d2 = np.sqrt(np.sum((pts[remaining] - center) ** 2, axis=1))
-		still_outside = remaining[d2 > radius]
-		if len(still_outside) == len(remaining):
-			# Safety: if no progress, process one by one
-			for idx in still_outside:
-				p = pts[idx]
-				di = float(np.sqrt(np.sum((p - center) ** 2)))
-				if di <= radius:
-					continue
-				radius = 0.5 * (radius + di)
-				center = (center * radius + (di - radius) * p) / di
-			break
-		remaining = still_outside
+	# Ritter iteration, sequential per point (a Python loop over the coordinates is
+	# cheaper than keeping NumPy temporaries per step)
+	for pointX, pointY, pointZ in pts.tolist():
+		deltaX = pointX - centerX
+		deltaY = pointY - centerY
+		deltaZ = pointZ - centerZ
+		distance = math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ)
+		if distance <= radius:
+			continue
+		radius = 0.5 * (radius + distance)
+		scale = (distance - radius) / distance
+		centerX += deltaX * scale
+		centerY += deltaY * scale
+		centerZ += deltaZ * scale
 
-	return (float(center[0]), float(center[1]), float(center[2])), float(radius)
+	return (centerX, centerY, centerZ), radius
 
 
 def joinObjects(objList):

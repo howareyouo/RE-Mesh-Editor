@@ -2474,30 +2474,40 @@ def writeMesh(reMeshFile, destination, versionIdentifier=None):
 	`versionIdentifier` (any of the three namespaces); without one the version is taken
 	from `reMeshFile.meshVersion`, which is only set for a mesh that was read from a
 	file -- a mesh built by ParsedREMeshToREMesh carries 0 and needs one. A path is
-	opened and closed here; a stream is written from its current position and left open.
+	written through a sibling temporary file that replaces it only once the whole mesh
+	is written; a stream is written from its current position and left open.
 	"""
 	if reMeshFile.isMPLY:
 		raise NotImplementedError("MPLY mesh export is not supported")
-	if isinstance(destination, (str, bytes, os.PathLike)):
-		filepath = destination
-		print("Writing to " + filepath)
-		file = openFileWrite(filepath, MESH_IO_BUFFER_SIZE)
-		closeFile = True
+	isPath = isinstance(destination, (str, bytes, os.PathLike))
+	if isPath:
+		filepath = os.fspath(destination)
+		print(f"Writing to {filepath}")
 	else:
 		filepath = None
 		file = destination
-		closeFile = False
 		if versionIdentifier is None:
 			versionIdentifier = reMeshFile.meshVersion
 	resolved = resolveMeshVersion(versionIdentifier, filepath)
 	_warnVersionFallback(resolved, writing=True)
 
 	reMeshFile.meshVersion = resolved.fileVersion
+	if not isPath:
+		reMeshFile.write(file, resolved.remapVersion)
+		return
+	# An error mid-write (an out of range float in a header, say) must not leave the
+	# previously exported mesh truncated, so the target is only replaced on success.
+	tempPath = filepath + (b".tmp" if isinstance(filepath, bytes) else ".tmp")
+	file = openFileWrite(tempPath, MESH_IO_BUFFER_SIZE)
 	try:
 		reMeshFile.write(file, resolved.remapVersion)
-	finally:
-		if closeFile:
-			file.close()
+		file.close()
+		os.replace(tempPath, filepath)
+	except BaseException:
+		file.close()
+		if os.path.exists(tempPath):
+			os.remove(tempPath)
+		raise
 
 
 def readREMesh(filepath, lodTarget=None):
