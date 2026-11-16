@@ -794,7 +794,7 @@ def _export_process_lods(meshLODCollectionList, options, profile, parsedMesh, er
 								subMeshWorldMatrix = rotateNeg90Matrix @ rawsubmesh.matrix_world
 							else:
 								subMeshWorldMatrix = rawsubmesh.matrix_world
-							blendRot = np.array(subMeshWorldMatrix.to_3x3())
+							blendRot = np.ascontiguousarray(subMeshWorldMatrix.to_3x3(), dtype=np.float32)
 							basisCo = np.empty(skVertCount * 3, dtype=np.float32)
 							basisBlock.data.foreach_get("co", basisCo)
 							basisCo = basisCo.reshape(-1, 3)

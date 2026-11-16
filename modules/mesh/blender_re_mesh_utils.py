@@ -124,7 +124,9 @@ def createMaterialDict(materialNameList):
 	materialDict = {}
 	for materialName in materialNameList:
 		material = bpy.data.materials.new(materialName)
-		material.use_nodes = True
+		#Deprecated no-op on Blender 5.0+, still required on 4.x
+		if bpy.app.version < (5, 0, 0):
+			material.use_nodes = True
 		materialDict[materialName] = material
 	return materialDict
 

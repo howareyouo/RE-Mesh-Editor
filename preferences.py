@@ -129,9 +129,9 @@ class REMeshPreferences(AddonPreferences):
 		default = os.path.join(os.path.dirname(os.path.realpath(__file__)),"TextureCache")
 	)
 	useDDS: BoolProperty(
-		name="Use DDS Textures (Blender 4.2 or higher)",
-		description = "Use DDS textures when loading textures instead of converting to PNG.\nThis greatly improves mesh import speed but is only usable on Blender 4.2 or higher.\nIf the Blender version is less than 4.2, this option will do nothing",
-		default = False if bpy.app.version < (4,2,0) else True
+		name="Use DDS Textures",
+		description = "Use DDS textures when loading textures instead of converting to PNG.\nThis greatly improves mesh import speed",
+		default = True
 	)
 	convertTexToPNG: BoolProperty(
 		name="Convert Tex to PNG",

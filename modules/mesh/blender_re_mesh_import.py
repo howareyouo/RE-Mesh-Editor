@@ -365,7 +365,7 @@ def importMesh(meshName="newMesh", vertexList=[], faceList=[], vertexNormalList=
 
 		# Deltas are decoded in game space; rotate them to match the mesh's rotated
 		# basis when rotate90 is enabled (ported from REME v0.73).
-		rotN = np.asarray(rotate90Matrix.to_3x3(), dtype=np.float32) if rotate90 else None
+		rotN = np.ascontiguousarray(rotate90Matrix.to_3x3(), dtype=np.float32) if rotate90 else None
 		for blendShapeEntry in blendShapeList:
 			name = blendShapeEntry.blendShapeName
 			deltas = np.asarray(blendShapeEntry.deltas, dtype=np.float32).reshape(-1, 3)

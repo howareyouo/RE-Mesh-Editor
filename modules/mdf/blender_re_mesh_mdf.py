@@ -10,7 +10,8 @@ from mathutils import Vector
 from ..gen_functions import isLinux,resolveLinuxPath,fname,readUTF16String,DEBUG_MODE,debugprint
 from ..blender_utils import arrangeNodeTree,showErrorMessageBox
 from ..tex.tex_paths import SearchRoot, TEX_EXTENSION, TEX_MATCH_VERSION, findTextureFile
-from .node_factories import addMathNode, addSeparateColor
+from .node_factories import addMathNode, addMixColorNode, addSeparateColor
+from .node_factories import MIX_A_INPUT, MIX_B_INPUT, MIX_FACTOR_INPUT, MIX_RESULT_OUTPUT
 def getAnisoInputName(nodeBSDF):
 	for inputName in nodeBSDF.inputs.keys():
 		if inputName == "Anisotropic" or "Anisotropic IOR" in inputName:
@@ -1003,12 +1004,8 @@ def setupMaterialNodeTree(blenderMaterial, mdfMaterial, gameName, materialName, 
 			nodeBSDF.inputs["Base Color"].default_value = tuple(glassColor.propValue)
 	if "eyetear" in mdfMaterial.mmtrPath.lower():
 		#RE9 eyetear: full blend, no shadow casting, base alpha hidden (ported from REME v0.73)
-		#blend_method/shadow_method were removed in Blender 4.2+, guard both
-		try:
-			blenderMaterial.blend_method = "BLEND"
-			blenderMaterial.shadow_method = "NONE"
-		except:
-			pass
+		blenderMaterial.surface_render_method = "BLENDED"
+		blenderMaterial.use_transparent_shadow = True
 		nodeBSDF.inputs["Alpha"].default_value = 0.0
 	currentYPos = 800
 	currentXPos = -1900
@@ -1073,8 +1070,6 @@ def setupMaterialNodeTree(blenderMaterial, mdfMaterial, gameName, materialName, 
 			
 	if matInfo["shaderType"] in alphaBlendShaderTypes:
 		matInfo["isAlphaBlend"] = True
-		if bpy.app.version < (4,2,0):
-			blenderMaterial.shadow_method = "NONE"
 	elif matInfo["mmtrName"] == "env_decal.mmtr":
 		matInfo["isAlphaBlend"] = True
 			
@@ -1204,14 +1199,12 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 		#nodeTree.links.new(UVMap1Node.outputs["UV"],skinMappingGroupNode.inputs["UV"])
 					
 		nodeTree.links.new(skinMappingGroupNode.outputs["Vector"],skinMapNode.inputs["Vector"])
-		overlaySkinNode = nodes.new("ShaderNodeMixRGB")
-		overlaySkinNode.location = skinMapNode.location + Vector((300,0))
-		overlaySkinNode.blend_type = "OVERLAY"
-		overlaySkinNode.inputs["Fac"].default_value = 1.0
-		links.new(skinMapNode.outputs["Color"],overlaySkinNode.inputs["Color1"])
+		overlaySkinNode = addMixColorNode(nodes, "OVERLAY", location = skinMapNode.location + Vector((300,0)))
+		overlaySkinNode.inputs[MIX_FACTOR_INPUT].default_value = 1.0
+		links.new(skinMapNode.outputs["Color"],overlaySkinNode.inputs[MIX_A_INPUT])
 		if matInfo["albedoNodeLayerGroup"].currentOutSocket != None:
-			links.new(matInfo["albedoNodeLayerGroup"].currentOutSocket,overlaySkinNode.inputs["Color2"])
-			matInfo["albedoNodeLayerGroup"].currentOutSocket = overlaySkinNode.outputs["Color"]
+			links.new(matInfo["albedoNodeLayerGroup"].currentOutSocket,overlaySkinNode.inputs[MIX_B_INPUT])
+			matInfo["albedoNodeLayerGroup"].currentOutSocket = overlaySkinNode.outputs[MIX_RESULT_OUTPUT]
 						
 		#matInfo["albedoNodeLayerGroup"].addMixLayer(skinMapNode.outputs["Color"],factorOutSocket = None,mixType = "OVERLAY",mixFactor = 1.0)
 					
@@ -1227,21 +1220,17 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 						
 			hairOverBNode = addPropertyNode(matInfo["mPropDict"]["HairOverColorB"], matInfo["currentPropPos"], nodeTree)
 						
-			mixHairOverNode = nodes.new("ShaderNodeMixRGB")
-			mixHairOverNode.location = matInfo["textureNodeDict"]["HairOverMap"].location + Vector((300,0))
-			mixHairOverNode.blend_type = "MIX"
+			mixHairOverNode = addMixColorNode(nodes, "MIX", location = matInfo["textureNodeDict"]["HairOverMap"].location + Vector((300,0)))
 			#The input order may need to be swapped
-			links.new(hairOverANode.outputs["Color"],mixHairOverNode.inputs["Color2"])
-			links.new(hairOverBNode.outputs["Color"],mixHairOverNode.inputs["Color1"])
-			links.new(matInfo["textureNodeDict"]["HairOverMap"].outputs["Alpha"],mixHairOverNode.inputs["Fac"])
+			links.new(hairOverANode.outputs["Color"],mixHairOverNode.inputs[MIX_B_INPUT])
+			links.new(hairOverBNode.outputs["Color"],mixHairOverNode.inputs[MIX_A_INPUT])
+			links.new(matInfo["textureNodeDict"]["HairOverMap"].outputs["Alpha"],mixHairOverNode.inputs[MIX_FACTOR_INPUT])
 						
-			multHairOverNode = nodes.new("ShaderNodeMixRGB")
-			multHairOverNode.location = mixHairOverNode.location + Vector((300,0))
-			multHairOverNode.blend_type = "MULTIPLY"
-			links.new(mixHairOverNode.outputs["Color"],multHairOverNode.inputs["Color1"])
-			links.new(matInfo["textureNodeDict"]["HairOverMap"].outputs["Color"],multHairOverNode.inputs["Color2"])
-			multHairOverNode.inputs["Fac"].default_value = 1.0
-			hairOverOutSocket = multHairOverNode.outputs["Color"]
+			multHairOverNode = addMixColorNode(nodes, "MULTIPLY", location = mixHairOverNode.location + Vector((300,0)))
+			links.new(mixHairOverNode.outputs[MIX_RESULT_OUTPUT],multHairOverNode.inputs[MIX_A_INPUT])
+			links.new(matInfo["textureNodeDict"]["HairOverMap"].outputs["Color"],multHairOverNode.inputs[MIX_B_INPUT])
+			multHairOverNode.inputs[MIX_FACTOR_INPUT].default_value = 1.0
+			hairOverOutSocket = multHairOverNode.outputs[MIX_RESULT_OUTPUT]
 		#TODO Look into correct way to apply hair over, alpha is used to blend through two hairover colors, also input order may need to be changed. Alma's hair does not display correctly with inputs not swapped, but swapping causes issues on things without hairover.
 		matInfo["albedoNodeLayerGroup"].addMixLayer(hairOverOutSocket,factorOutSocket = useHairOverFactorSocket,mixType = "MULTIPLY",mixFactor = 1.0,swapInputs = False)
 	#Base layer overrides
@@ -1695,13 +1684,12 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 						
 					currentMaskSepNode = addSeparateColor(nodes, links, location = currentPos, sourceSocket = currentMaskNode.outputs["Color"])
 								
-					mixColorNode = nodes.new("ShaderNodeMixRGB")
-					mixColorNode.location = currentMaskNode.location + Vector((300,0))
-					mixColorNode.inputs["Color1"].default_value = (0.065,0.065,0.065,1.0)
-					mixColorNode.inputs["Color2"].default_value = (0.14,0.12,0.08,1.0)
-					links.new(currentMaskSepNode.outputs["Green"],mixColorNode.inputs["Fac"])
+					mixColorNode = addMixColorNode(nodes, location = currentMaskNode.location + Vector((300,0)))
+					mixColorNode.inputs[MIX_A_INPUT].default_value = (0.065,0.065,0.065,1.0)
+					mixColorNode.inputs[MIX_B_INPUT].default_value = (0.14,0.12,0.08,1.0)
+					links.new(currentMaskSepNode.outputs["Green"],mixColorNode.inputs[MIX_FACTOR_INPUT])
 								
-					matInfo["albedoNodeLayerGroup"].addMixLayer(mixColorNode.outputs["Color"],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 1.0)
+					matInfo["albedoNodeLayerGroup"].addMixLayer(mixColorNode.outputs[MIX_RESULT_OUTPUT],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 1.0)
 					matInfo["roughnessNodeLayerGroup"].addMixLayer(currentMaskNode.outputs["Alpha"],factorOutSocket = None,mixType = "MIX",mixFactor = 1.0)
 	#Finish process by linking to bsdf shader
 				
@@ -1903,12 +1891,11 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 				useNukiNode = addPropertyNode(matInfo["mPropDict"]["UseNuki_Dissolve"], matInfo["currentPropPos"], nodeTree)
 				dissolveNode = addPropertyNode(matInfo["mPropDict"]["Nuki_Dissolve"], matInfo["currentPropPos"], nodeTree)
 							
-				mixNukiNode = nodes.new("ShaderNodeMixRGB")
-				mixNukiNode.location = useNukiNode.location + Vector((300,0))
-				links.new(nukiNode.outputs["Value"],mixNukiNode.inputs["Color1"])
-				links.new(dissolveNode.outputs["Value"],mixNukiNode.inputs["Color2"])
-				links.new(useNukiNode.outputs["Value"],mixNukiNode.inputs["Fac"])
-				clippingThresholdOutSocket = mixNukiNode.outputs["Color"]
+				mixNukiNode = addMixColorNode(nodes, location = useNukiNode.location + Vector((300,0)))
+				links.new(nukiNode.outputs["Value"],mixNukiNode.inputs[MIX_A_INPUT])
+				links.new(dissolveNode.outputs["Value"],mixNukiNode.inputs[MIX_B_INPUT])
+				links.new(useNukiNode.outputs["Value"],mixNukiNode.inputs[MIX_FACTOR_INPUT])
+				clippingThresholdOutSocket = mixNukiNode.outputs[MIX_RESULT_OUTPUT]
 							
 			else:
 				clippingThresholdOutSocket = nukiNode.outputs["Value"]
@@ -1948,18 +1935,11 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 				if matInfo["alphaSocket"] != None: 
 					links.new(matInfo["alphaSocket"],nodeBSDF.inputs["Alpha"])
 		else:
-			if bpy.app.version < (4,2,0):
-				matInfo["blenderMaterial"].blend_method = "BLEND"
-				matInfo["blenderMaterial"].shadow_method = "NONE"
-			else:
-				matInfo["blenderMaterial"].surface_render_method = "BLENDED"
-				matInfo["blenderMaterial"].use_transparent_shadow = True
-				matInfo["disableShadowCast"] = True
+			matInfo["blenderMaterial"].surface_render_method = "BLENDED"
+			matInfo["blenderMaterial"].use_transparent_shadow = True
+			matInfo["disableShadowCast"] = True
 						
 			links.new(matInfo["alphaSocket"],nodeBSDF.inputs["Alpha"])
-		#Blender removed blend and shadow method in 4.2+ so everything will just be alpha hashed now
-		#blenderMaterial.blend_method = "CLIP"
-		#blenderMaterial.shadow_method = "CLIP"
 				
 	if (matInfo["gameName"] == "SF6" and "ClothAniso_PrimalyAnisotropy" in matInfo["mPropDict"]):
 		linkPropertyToBSDF(matInfo, nodeTree, nodeBSDF, "ClothAniso_PrimalyAnisotropy", getAnisoInputName(nodeBSDF))
@@ -2059,21 +2039,20 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 				)
 				links.new(edgePowNode.outputs["Value"], edgePowerNode.inputs[1])
 
-			edgeMixNode = nodes.new("ShaderNodeMixRGB")
-			edgeMixNode.name = "SF6 See Through Opacity"
-			edgeMixNode.inputs["Color2"].default_value = (1.0, 1.0, 1.0, 1.0)
-			links.new(edgePowerNode.outputs["Value"], edgeMixNode.inputs["Fac"])
+			edgeMixNode = addMixColorNode(nodes, name = "SF6 See Through Opacity")
+			edgeMixNode.inputs[MIX_B_INPUT].default_value = (1.0, 1.0, 1.0, 1.0)
+			links.new(edgePowerNode.outputs["Value"], edgeMixNode.inputs[MIX_FACTOR_INPUT])
 
 			invertEdgeAlphaNode = addMathNode(nodes, "SUBTRACT", name = "SF6 See Through Base Opacity")
 			invertEdgeAlphaNode.inputs[0].default_value = 1.0
 			links.new(edgeAlphaNode.outputs["Value"], invertEdgeAlphaNode.inputs[1])
 
-			links.new(invertEdgeAlphaNode.outputs["Value"], edgeMixNode.inputs[1])
+			links.new(invertEdgeAlphaNode.outputs["Value"], edgeMixNode.inputs[MIX_A_INPUT])
 
 			if matInfo.get("alphaSocket") is not None:
 				finalAlphaNode = addMathNode(nodes, "MULTIPLY", name = "SF6 See Through Final Alpha")
 				links.new(matInfo["alphaSocket"], finalAlphaNode.inputs[0])
-				links.new(edgeMixNode.outputs["Color"], finalAlphaNode.inputs[1])
+				links.new(edgeMixNode.outputs[MIX_RESULT_OUTPUT], finalAlphaNode.inputs[1])
 				matInfo["alphaSocket"] = finalAlphaNode.outputs["Value"]
 						
 						
@@ -2104,11 +2083,6 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 		links.new(lightPathNode.outputs["Is Shadow Ray"],mixShader.inputs["Fac"])
 		matInfo["currentShaderOutput"] = mixShader.outputs["Shader"]
 				
-	#if blenderMaterial.blend_method == "OPAQUE":#Remove alpha connection if the material doesn't have alpha enabled. ATOS causes black spots otherwise.
-	#	if len(nodeBSDF.inputs['Alpha'].links) > 0:
-	#		alphaLink = nodeBSDF.inputs['Alpha'].links[0]
-	#		blenderMaterial.node_tree.links.remove(alphaLink)
-				
 	if loadUnusedProps:
 		for prop in matInfo["mPropDict"].values():
 			propNode = addPropertyNode(prop,currentPropPos,blenderMaterial.node_tree)
@@ -2138,7 +2112,7 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 
 def importMDF(mdfFile,meshMaterialDict,loadUnusedTextures,loadUnusedProps,useBackfaceCulling,reloadCachedTextures,chunkPath = "",gameName = None,arrangeNodes = False,meshPath=None,sf6CmdIndex=0,sf6CostumeIndex=1):
 	TEXTURE_CACHE_DIR = bpy.context.preferences.addons[ADDON_NAME].preferences.textureCachePath
-	USE_DDS = bpy.context.preferences.addons[ADDON_NAME].preferences.useDDS == True and bpy.app.version >= (4,2,0)
+	USE_DDS = bpy.context.preferences.addons[ADDON_NAME].preferences.useDDS == True
 	
 	inErrorState = False
 	loadedImageDict = dict()
@@ -2192,10 +2166,10 @@ def importMDF(mdfFile,meshMaterialDict,loadUnusedTextures,loadUnusedProps,useBac
 	for materialName in meshMaterialDict.keys():
 		#print(materialName)
 		blenderMaterial = meshMaterialDict[materialName]
-		blenderMaterial.use_nodes = True
-		blenderMaterial.blend_method = "HASHED"#Blender 4.2 removed clip and opaque blend options, so everything has to be hash or blend
-		if bpy.app.version < (4,2,0):
-			blenderMaterial.shadow_method = "HASHED"
+		#Deprecated no-op on Blender 5.0+, still required on 4.x
+		if bpy.app.version < (5, 0, 0):
+			blenderMaterial.use_nodes = True
+		blenderMaterial.surface_render_method = "DITHERED"
 		blenderMaterial.node_tree.nodes.clear()
 		mdfMaterial = mdfMaterialDict.get(materialName,None)
 		textureNodeInfoList = []

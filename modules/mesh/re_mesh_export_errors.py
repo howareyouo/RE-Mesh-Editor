@@ -1,5 +1,4 @@
 from ..gen_functions import textColors
-import textwrap
 
 try:
     import bpy
@@ -74,6 +73,7 @@ if bpy is not None:
             return context.window_manager.invoke_props_dialog(self, width=ERROR_WINDOW_SIZE)
 
         def draw(self, context):
+            from ..blender_utils import addMultilineLabel
             layout = self.layout
             rowCount = 2
             uifontscale = 9 * context.preferences.view.ui_scale
@@ -101,19 +101,10 @@ if bpy is not None:
                 item = self.errorList_items[self.errorList_index]
                 col2.label(text=f"Error Info: {item.errorType}")
                 box = col2.box()
-                row = box.row()
-                for line in item.errorDescription.splitlines():
-                    line = line.strip()
-                    for chunk in textwrap.wrap(line, width=max_label_width):
-                        box.label(text=chunk)
-                        rowCount += 1
+                rowCount += addMultilineLabel(box, item.errorDescription, max_label_width)
                 row = layout.row()
                 if item.objectSetString != "":
-                    for line in item.objectSetString.splitlines():
-                        line = line.strip()
-                        for chunk in textwrap.wrap(line, width=max_label_width):
-                            box.label(text=chunk)
-                            rowCount += 1
+                    rowCount += addMultilineLabel(box, item.objectSetString, max_label_width)
             col1.label(text=f"Error Count: {str(len(self.errorList_items))}")
             col1.template_list(
                 listtype_name="MESH_UL_REMeshErrorList",

@@ -1,6 +1,7 @@
 import bpy
 import numpy as np
 from .image_utils import NRMRToNRRX
+from ...blender_utils import setImageColorSpace
 #-------------------
 #Shared helpers for texture type packing.
 #
@@ -38,7 +39,7 @@ _sourcePixelCacheKey = None
 def _createOutImage(outImageName,imageXRes,imageYRes,isData,colorspace):
     outImg = bpy.data.images.new(outImageName,imageXRes,imageYRes,alpha = True,is_data = isData)
     outImg.alpha_mode = "CHANNEL_PACKED"
-    outImg.colorspace_settings.name = colorspace
+    setImageColorSpace(outImg, colorspace)
     return outImg
 
 def _packRGBAlpha(textureSetName,imageXRes,imageYRes,outImageName,colorSource,alphaSpec):

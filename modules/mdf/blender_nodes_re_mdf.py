@@ -2,7 +2,9 @@ import bpy
 import os
 from .mdf_value import is_color_prop,flipSF6CustomizeValues
 from .blender_re_mesh_mdf import albedoTypeSet
-from .node_factories import addMathNode, addSeparateColor
+from .node_factories import addMathNode, addMixColorNode, addSeparateColor
+from .node_factories import MIX_A_INPUT, MIX_B_INPUT, MIX_FACTOR_INPUT, MIX_RESULT_OUTPUT
+from ..blender_utils import setImageColorSpace
 
 from mathutils import Vector
 # Hair meshes use ambient occlusion with the second UV map
@@ -245,11 +247,10 @@ def getDualUVMappingNodeGroup(nodeTree):
 		
 		currentLoc[0] += 300
 		
-		vectorMixNode = nodes.new("ShaderNodeMixRGB")
-		vectorMixNode.location = currentLoc
-		links.new(secondaryUVClampNode.outputs["Result"],vectorMixNode.inputs["Fac"])
-		links.new(inNode.outputs["UV1"],vectorMixNode.inputs["Color1"])
-		links.new(inNode.outputs["UV2"],vectorMixNode.inputs["Color2"])
+		vectorMixNode = addMixColorNode(nodes, location = currentLoc)
+		links.new(secondaryUVClampNode.outputs["Result"],vectorMixNode.inputs[MIX_FACTOR_INPUT])
+		links.new(inNode.outputs["UV1"],vectorMixNode.inputs[MIX_A_INPUT])
+		links.new(inNode.outputs["UV2"],vectorMixNode.inputs[MIX_B_INPUT])
 		currentLoc[0] += 300
 		
 		locCombineNode = nodes.new("ShaderNodeCombineXYZ")
@@ -266,7 +267,7 @@ def getDualUVMappingNodeGroup(nodeTree):
 		
 		mappingNode = nodes.new("ShaderNodeMapping")
 		mappingNode.location = currentLoc
-		links.new(vectorMixNode.outputs["Color"],mappingNode.inputs["Vector"])
+		links.new(vectorMixNode.outputs[MIX_RESULT_OUTPUT],mappingNode.inputs["Vector"])
 		links.new(locCombineNode.outputs["Vector"],mappingNode.inputs["Location"])
 		links.new(rotCombineNode.outputs["Vector"],mappingNode.inputs["Rotation"])
 		links.new(inNode.outputs["Tiling"],mappingNode.inputs["Scale"])
@@ -402,20 +403,18 @@ class dynamicColorMixLayerNodeGroup():
 		if self.currentOutSocket == None:#For the first layer added, just store the out socket since it's not being mixed with anything
 			self.currentOutSocket = colorOutSocket
 		else:
-			mixNode = self.node_tree.nodes.new('ShaderNodeMixRGB')
-			mixNode.location = (self.nodeLoc[0]+(self.currentOutSocket.node.width+100),self.nodeLoc[1])
-			mixNode.blend_type = mixType
-			mixNode.inputs["Fac"].default_value = mixFactor
+			mixNode = addMixColorNode(self.node_tree.nodes, mixType, location = (self.nodeLoc[0]+(self.currentOutSocket.node.width+100),self.nodeLoc[1]))
+			mixNode.inputs[MIX_FACTOR_INPUT].default_value = mixFactor
 			
 			if swapInputs:
-				self.node_tree.links.new(self.currentOutSocket,mixNode.inputs["Color2"])
-				self.node_tree.links.new(colorOutSocket,mixNode.inputs["Color1"])
+				self.node_tree.links.new(self.currentOutSocket,mixNode.inputs[MIX_B_INPUT])
+				self.node_tree.links.new(colorOutSocket,mixNode.inputs[MIX_A_INPUT])
 			else:
-				self.node_tree.links.new(self.currentOutSocket,mixNode.inputs["Color1"])
-				self.node_tree.links.new(colorOutSocket,mixNode.inputs["Color2"])
+				self.node_tree.links.new(self.currentOutSocket,mixNode.inputs[MIX_A_INPUT])
+				self.node_tree.links.new(colorOutSocket,mixNode.inputs[MIX_B_INPUT])
 			if factorOutSocket != None:
-				self.node_tree.links.new(factorOutSocket,mixNode.inputs["Fac"])
-			self.currentOutSocket = mixNode.outputs["Color"]
+				self.node_tree.links.new(factorOutSocket,mixNode.inputs[MIX_FACTOR_INPUT])
+			self.currentOutSocket = mixNode.outputs[MIX_RESULT_OUTPUT]
 
 class dynamicArrayTextureSelectorNodeGroup():
 	def __init__(self,nodeTree):
@@ -455,21 +454,19 @@ class dynamicArrayTextureSelectorNodeGroup():
 			compareNode.inputs[2].default_value = 0.5#Epsilon
 			compareNode.location = (outNodeLoc[0],outNodeLoc[1]+300)
 			
-			mixNode = self.node_tree.nodes.new('ShaderNodeMixRGB')
-			mixNode.location = (outNodeLoc[0],outNodeLoc[1]+600)
+			mixNode = addMixColorNode(self.node_tree.nodes, location = (outNodeLoc[0],outNodeLoc[1]+600))
 			
-			self.node_tree.links.new(self.currentOutSocket,mixNode.inputs["Color1"])
-			self.node_tree.links.new(colorOutSocket,mixNode.inputs["Color2"])
-			self.node_tree.links.new(compareNode.outputs["Value"],mixNode.inputs["Fac"])
-			self.currentOutSocket = mixNode.outputs["Color"]
+			self.node_tree.links.new(self.currentOutSocket,mixNode.inputs[MIX_A_INPUT])
+			self.node_tree.links.new(colorOutSocket,mixNode.inputs[MIX_B_INPUT])
+			self.node_tree.links.new(compareNode.outputs["Value"],mixNode.inputs[MIX_FACTOR_INPUT])
+			self.currentOutSocket = mixNode.outputs[MIX_RESULT_OUTPUT]
 			
-			mixAlphaNode = self.node_tree.nodes.new('ShaderNodeMixRGB')
-			mixAlphaNode.location = (outNodeLoc[0],outNodeLoc[1]+900)
+			mixAlphaNode = addMixColorNode(self.node_tree.nodes, location = (outNodeLoc[0],outNodeLoc[1]+900))
 			
-			self.node_tree.links.new(self.currentOutAlphaSocket,mixAlphaNode.inputs["Color1"])
-			self.node_tree.links.new(alphaOutSocket,mixAlphaNode.inputs["Color2"])
-			self.node_tree.links.new(compareNode.outputs["Value"],mixAlphaNode.inputs["Fac"])
-			self.currentOutAlphaSocket = mixAlphaNode.outputs["Color"]
+			self.node_tree.links.new(self.currentOutAlphaSocket,mixAlphaNode.inputs[MIX_A_INPUT])
+			self.node_tree.links.new(alphaOutSocket,mixAlphaNode.inputs[MIX_B_INPUT])
+			self.node_tree.links.new(compareNode.outputs["Value"],mixAlphaNode.inputs[MIX_FACTOR_INPUT])
+			self.currentOutAlphaSocket = mixAlphaNode.outputs[MIX_RESULT_OUTPUT]
 
 missingTexTypeDict = {
 	"ALBD":(1.0,0.0,0.0,1.0),
@@ -525,7 +522,7 @@ def addImageNode(nodeTree,textureType,imageList,texturePath,currentPos):
 				imageNode.image.update()
 				#print(f"Created \"Missing {textureType}\" texture.")
 		imageNode.image.alpha_mode = "CHANNEL_PACKED"
-		imageNode.image.colorspace_settings.name = colorSpace
+		setImageColorSpace(imageNode.image, colorSpace)
 			
 	else:
 		#Create image array selector
@@ -546,7 +543,7 @@ def addImageNode(nodeTree,textureType,imageList,texturePath,currentPos):
 			arrayImageNode.location = (currentXPos,currentPos[1])
 			
 			arrayImageNode.image = image
-			arrayImageNode.image.colorspace_settings.name = colorSpace
+			setImageColorSpace(arrayImageNode.image, colorSpace)
 			nodeTree.links.new(imageNode.outputs["Vector"],arrayImageNode.inputs["Vector"])
 			arrayGroup.addMixLayer(arrayImageNode.outputs["Color"],arrayImageNode.outputs["Alpha"],index)
 			currentXPos -= 300
@@ -612,11 +609,10 @@ def newALBNode (nodeTree,textureType,matInfo):
 			nodeTree
 		)
 
-		scaleNode = nodeTree.nodes.new("ShaderNodeMixRGB")
-		scaleNode.blend_type = "MULTIPLY"
-		scaleNode.inputs["Fac"].default_value = 1.0
-		scaleNode.inputs["Color2"].default_value = (2.0, 2.0, 2.0, 1.0)
-		nodeTree.links.new(colorNode.outputs["Color"], scaleNode.inputs["Color1"])
+		scaleNode = addMixColorNode(nodeTree.nodes, "MULTIPLY")
+		scaleNode.inputs[MIX_FACTOR_INPUT].default_value = 1.0
+		scaleNode.inputs[MIX_B_INPUT].default_value = (2.0, 2.0, 2.0, 1.0)
+		nodeTree.links.new(colorNode.outputs["Color"], scaleNode.inputs[MIX_A_INPUT])
 
 		factorSocket = None
 		rateName = "CustomizeColor_0_BlendRate"
@@ -629,7 +625,7 @@ def newALBNode (nodeTree,textureType,matInfo):
 			)
 			factorSocket = rateNode.outputs["Value"]
 		
-		matInfo["albedoNodeLayerGroup"].addMixLayer(scaleNode.outputs["Color"], factorSocket, mixType="MULTIPLY", mixFactor=1.0)
+		matInfo["albedoNodeLayerGroup"].addMixLayer(scaleNode.outputs[MIX_RESULT_OUTPUT], factorSocket, mixType="MULTIPLY", mixFactor=1.0)
 	return imageNode
 def newNRMRNode (nodeTree,textureType,matInfo):
 	imageNode = nodeTree.nodes[textureType]
@@ -731,12 +727,11 @@ def newSF6StitchNode(nodeTree, imageNode, matInfo):
 			nodeTree
 		)
 
-		colorMixNode = nodeTree.nodes.new("ShaderNodeMixRGB")
-		colorMixNode.name = "SF6 Stitch AO Color"
-		nodeTree.links.new(stitchAOSocket, colorMixNode.inputs["Fac"])
-		nodeTree.links.new(colorANode.outputs["Color"], colorMixNode.inputs["Color1"])
-		nodeTree.links.new(colorBNode.outputs["Color"], colorMixNode.inputs["Color2"])
-		stitchColorSocket = colorMixNode.outputs["Color"]
+		colorMixNode = addMixColorNode(nodeTree.nodes, name = "SF6 Stitch AO Color")
+		nodeTree.links.new(stitchAOSocket, colorMixNode.inputs[MIX_FACTOR_INPUT])
+		nodeTree.links.new(colorANode.outputs["Color"], colorMixNode.inputs[MIX_A_INPUT])
+		nodeTree.links.new(colorBNode.outputs["Color"], colorMixNode.inputs[MIX_B_INPUT])
+		stitchColorSocket = colorMixNode.outputs[MIX_RESULT_OUTPUT]
 
 	elif colorAProp is not None:
 		stitchColorNode = addPropertyNode(
@@ -821,8 +816,6 @@ def newNAMNode (nodeTree,textureType,matInfo):
 			matInfo["isAlphaBlend"] = True
 	else:
 		matInfo["alphaSocket"] = imageNode.outputs["Alpha"]
-	if bpy.app.version < (4,2,0):
-		matInfo["blenderMaterial"].shadow_method = "NONE"
 	
 	if "Stitch_Color" in matInfo["mPropDict"]:
 		stitchColorNode = addPropertyNode(matInfo["mPropDict"]["Stitch_Color"], matInfo["currentPropPos"], nodeTree)
@@ -910,15 +903,13 @@ def newNRRTNode (nodeTree,textureType,matInfo):
 				nodeTree
 			)
 
-			occlusionMixNode = nodeTree.nodes.new("ShaderNodeMixRGB")
-			occlusionMixNode.name = "NROC Pattern Occlusion Strength"
-			occlusionMixNode.blend_type = "MIX"
-			occlusionMixNode.inputs["Color1"].default_value = (1.0, 1.0, 1.0, 1.0)
+			occlusionMixNode = addMixColorNode(nodeTree.nodes, "MIX", name = "NROC Pattern Occlusion Strength")
+			occlusionMixNode.inputs[MIX_A_INPUT].default_value = (1.0, 1.0, 1.0, 1.0)
 
-			nodeTree.links.new(patternOcclusionNode.outputs["Value"], occlusionMixNode.inputs["Fac"])
-			nodeTree.links.new(nodeGroupNode.outputs["Roughness"], occlusionMixNode.inputs["Color2"])
+			nodeTree.links.new(patternOcclusionNode.outputs["Value"], occlusionMixNode.inputs[MIX_FACTOR_INPUT])
+			nodeTree.links.new(nodeGroupNode.outputs["Roughness"], occlusionMixNode.inputs[MIX_B_INPUT])
 
-			occlusionSocket = occlusionMixNode.outputs["Color"]
+			occlusionSocket = occlusionMixNode.outputs[MIX_RESULT_OUTPUT]
 
 		matInfo["aoNodeLayerGroup"].addMixLayer(occlusionSocket)
 
@@ -931,15 +922,13 @@ def newNRRTNode (nodeTree,textureType,matInfo):
 				nodeTree
 			)
 
-			cavityMixNode = nodeTree.nodes.new("ShaderNodeMixRGB")
-			cavityMixNode.name = "NROC Pattern Cavity Strength"
-			cavityMixNode.blend_type = "MIX"
-			cavityMixNode.inputs["Color1"].default_value = (1.0, 1.0, 1.0, 1.0)
+			cavityMixNode = addMixColorNode(nodeTree.nodes, "MIX", name = "NROC Pattern Cavity Strength")
+			cavityMixNode.inputs[MIX_A_INPUT].default_value = (1.0, 1.0, 1.0, 1.0)
 
-			nodeTree.links.new(patternCavityNode.outputs["Value"], cavityMixNode.inputs["Fac"])
-			nodeTree.links.new(nodeGroupNode.outputs["BlueChannel"], cavityMixNode.inputs["Color2"])
+			nodeTree.links.new(patternCavityNode.outputs["Value"], cavityMixNode.inputs[MIX_FACTOR_INPUT])
+			nodeTree.links.new(nodeGroupNode.outputs["BlueChannel"], cavityMixNode.inputs[MIX_B_INPUT])
 
-			cavitySocket = cavityMixNode.outputs["Color"]
+			cavitySocket = cavityMixNode.outputs[MIX_RESULT_OUTPUT]
 
 		matInfo["cavityNodeLayerGroup"].addMixLayer(cavitySocket)
 	elif textureType == "NormalRoughnessCavityMap":
@@ -1160,11 +1149,10 @@ def newSF6MaskNode(nodeTree, textureType, matInfo):
 					nodeTree
 				)
 
-				scaleNode = nodeTree.nodes.new("ShaderNodeMixRGB")
-				scaleNode.blend_type = "MULTIPLY"
-				scaleNode.inputs["Fac"].default_value = 1.0
-				scaleNode.inputs["Color2"].default_value = (2.0, 2.0, 2.0, 1.0)
-				nodeTree.links.new(colorNode.outputs["Color"], scaleNode.inputs["Color1"])
+				scaleNode = addMixColorNode(nodeTree.nodes, "MULTIPLY")
+				scaleNode.inputs[MIX_FACTOR_INPUT].default_value = 1.0
+				scaleNode.inputs[MIX_B_INPUT].default_value = (2.0, 2.0, 2.0, 1.0)
+				nodeTree.links.new(colorNode.outputs["Color"], scaleNode.inputs[MIX_A_INPUT])
 
 				factorSocket = maskSocket
 				rateName = f"CustomizeColor_{colorIndex}_BlendRate"
@@ -1176,12 +1164,11 @@ def newSF6MaskNode(nodeTree, textureType, matInfo):
 					)
 					factorSocket = makeMaskRateFactor(nodeTree, maskSocket, rateNode.outputs["Value"])
 
-				mixNode = nodeTree.nodes.new("ShaderNodeMixRGB")
-				mixNode.blend_type = "MULTIPLY" if blendSwitch else "MIX"
-				nodeTree.links.new(tintSocket, mixNode.inputs["Color1"])
-				nodeTree.links.new(scaleNode.outputs["Color"], mixNode.inputs["Color2"])
-				nodeTree.links.new(factorSocket, mixNode.inputs["Fac"])
-				tintSocket = mixNode.outputs["Color"]
+				mixNode = addMixColorNode(nodeTree.nodes, "MULTIPLY" if blendSwitch else "MIX")
+				nodeTree.links.new(tintSocket, mixNode.inputs[MIX_A_INPUT])
+				nodeTree.links.new(scaleNode.outputs[MIX_RESULT_OUTPUT], mixNode.inputs[MIX_B_INPUT])
+				nodeTree.links.new(factorSocket, mixNode.inputs[MIX_FACTOR_INPUT])
+				tintSocket = mixNode.outputs[MIX_RESULT_OUTPUT]
 
 			for prefix, layerGroup in (
 				("CustomizeRoughness", roughnessLayerGroup),
@@ -1306,42 +1293,39 @@ def newATOSNode (nodeTree,textureType,matInfo):
 		currentPos[0] += 300
 
 		if alphaUV2Node != None:
-			mixUVAlphaNode = nodeTree.nodes.new('ShaderNodeMixRGB')
-			mixUVAlphaNode.location = currentPos
-			nodeTree.links.new(separateNode.outputs["Red"],mixUVAlphaNode.inputs["Color1"])
-			nodeTree.links.new(separateNodeUV2.outputs["Red"],mixUVAlphaNode.inputs["Color2"])
-			nodeTree.links.new(alphaUV2Node.outputs["Value"],mixUVAlphaNode.inputs["Fac"])
+			mixUVAlphaNode = addMixColorNode(nodeTree.nodes, location = currentPos)
+			nodeTree.links.new(separateNode.outputs["Red"],mixUVAlphaNode.inputs[MIX_A_INPUT])
+			nodeTree.links.new(separateNodeUV2.outputs["Red"],mixUVAlphaNode.inputs[MIX_B_INPUT])
+			nodeTree.links.new(alphaUV2Node.outputs["Value"],mixUVAlphaNode.inputs[MIX_FACTOR_INPUT])
 			currentPos[0] += 300
 			if not isMTOS and not isMaskAlpha:
-				matInfo["alphaSocket"] = mixUVAlphaNode.outputs["Color"]
+				matInfo["alphaSocket"] = mixUVAlphaNode.outputs[MIX_RESULT_OUTPUT]
 		else:
 			if not isMTOS and not isMaskAlpha:
 				matInfo["alphaSocket"] = separateNode.outputs["Red"]
 		
 		if occlusionUV2Node != None or useLegacyHairUV2Occlusion:
-			mixUVOCCNode = nodeTree.nodes.new('ShaderNodeMixRGB')
-			mixUVOCCNode.location = currentPos
-			nodeTree.links.new(separateNode.outputs["Blue"],mixUVOCCNode.inputs["Color1"])
-			nodeTree.links.new(separateNodeUV2.outputs["Blue"],mixUVOCCNode.inputs["Color2"])
+			mixUVOCCNode = addMixColorNode(nodeTree.nodes, location = currentPos)
+			nodeTree.links.new(separateNode.outputs["Blue"],mixUVOCCNode.inputs[MIX_A_INPUT])
+			nodeTree.links.new(separateNodeUV2.outputs["Blue"],mixUVOCCNode.inputs[MIX_B_INPUT])
 			if occlusionUV2Node != None:
-				nodeTree.links.new(occlusionUV2Node.outputs["Value"],mixUVOCCNode.inputs["Fac"])
+				nodeTree.links.new(occlusionUV2Node.outputs["Value"],mixUVOCCNode.inputs[MIX_FACTOR_INPUT])
 			else:
 				if useLegacyHairUV2Occlusion:
-					mixUVOCCNode.inputs["Fac"].default_value = 1.0
+					mixUVOCCNode.inputs[MIX_FACTOR_INPUT].default_value = 1.0
 			currentPos[0] += 300
-			matInfo["aoNodeLayerGroup"].addMixLayer( mixUVOCCNode.outputs["Color"])
+			matInfo["aoNodeLayerGroup"].addMixLayer( mixUVOCCNode.outputs[MIX_RESULT_OUTPUT])
 		else:
 			if matInfo["gameName"] != "SF6":#SF6 uses occlusion channel for something else
 				matInfo["aoNodeLayerGroup"].addMixLayer(separateNode.outputs["Blue"])
 		
 		if cavityUV2Node != None:
-			mixUVCavityNode = nodeTree.nodes.new('ShaderNodeMixRGB')
-			mixUVCavityNode.location = currentPos
-			nodeTree.links.new(imageNode.outputs["Alpha"],mixUVCavityNode.inputs["Color1"])
-			nodeTree.links.new(imageNodeUV2.outputs["Alpha"],mixUVCavityNode.inputs["Color2"])
-			nodeTree.links.new(cavityUV2Node.outputs["Value"],mixUVCavityNode.inputs["Fac"])
+			mixUVCavityNode = addMixColorNode(nodeTree.nodes, location = currentPos)
+			nodeTree.links.new(imageNode.outputs["Alpha"],mixUVCavityNode.inputs[MIX_A_INPUT])
+			nodeTree.links.new(imageNodeUV2.outputs["Alpha"],mixUVCavityNode.inputs[MIX_B_INPUT])
+			nodeTree.links.new(cavityUV2Node.outputs["Value"],mixUVCavityNode.inputs[MIX_FACTOR_INPUT])
 			currentPos[0] += 300
-			matInfo["cavityNodeLayerGroup"].addMixLayer(mixUVCavityNode.outputs["Color"])
+			matInfo["cavityNodeLayerGroup"].addMixLayer(mixUVCavityNode.outputs[MIX_RESULT_OUTPUT])
 		else:
 			if textureType == "AlphaTranslucentOcclusionCavityMap":
 				matInfo["cavityNodeLayerGroup"].addMixLayer(imageNode.outputs["Alpha"])
@@ -1425,7 +1409,7 @@ def buildSF6DetailLayer(nodeTree, matInfo, prefix, propBase, tilingPropName, rou
 
 	detailImage = getattr(detailNode, "image", None)
 	if detailImage is not None:
-		detailImage.colorspace_settings.name = "Non-Color"
+		setImageColorSpace(detailImage, "Non-Color")
 
 	tilingName = f"{propBase}{letter}_{tilingPropName}"
 	if uvNode is not None and tilingName in props:
@@ -1476,15 +1460,14 @@ def buildSF6DetailLayer(nodeTree, matInfo, prefix, propBase, tilingPropName, rou
 			geometryNode.name = "geometryNode"
 		detailNormalSocket = geometryNode.outputs["Normal"]
 
-	mixNode = nodeTree.nodes.new("ShaderNodeMixRGB")
-	mixNode.blend_type = "MIX"
-	nodeTree.links.new(maskSockets[index], mixNode.inputs["Fac"])
-	nodeTree.links.new(detailNormalSocket, mixNode.inputs["Color1"])
-	nodeTree.links.new(normalNode.outputs["Normal"], mixNode.inputs["Color2"])
+	mixNode = addMixColorNode(nodeTree.nodes, "MIX")
+	nodeTree.links.new(maskSockets[index], mixNode.inputs[MIX_FACTOR_INPUT])
+	nodeTree.links.new(detailNormalSocket, mixNode.inputs[MIX_A_INPUT])
+	nodeTree.links.new(normalNode.outputs["Normal"], mixNode.inputs[MIX_B_INPUT])
 
 	normalizeNode = nodeTree.nodes.new("ShaderNodeVectorMath")
 	normalizeNode.operation = "NORMALIZE"
-	nodeTree.links.new(mixNode.outputs["Color"], normalizeNode.inputs[0])
+	nodeTree.links.new(mixNode.outputs[MIX_RESULT_OUTPUT], normalizeNode.inputs[0])
 	detailNormalSocket = normalizeNode.outputs["Vector"]
 
 	factorSocket = maskSockets[index]
@@ -1543,7 +1526,7 @@ def newSF6ClothDetailNode(nodeTree, textureType, matInfo):
 	if (wrinkleNode is not None and wrinkleRateProp is not None and wrinkleIsEnabled):
 		wrinkleImage = getattr(wrinkleNode, "image", None)
 		if wrinkleImage is not None:
-			wrinkleImage.colorspace_settings.name = "Non-Color"
+			setImageColorSpace(wrinkleImage, "Non-Color")
 
 		wrinkleDecodeNode, wrinkleNormalNode = addDecodedNormal(nodeTree, wrinkleNode, name="SF6 Cloth Wrinkle Normal")
 		wrinkleDecodeNode.name = "SF6 Cloth Wrinkle Decode"
@@ -1612,7 +1595,7 @@ def newSF6FurNode(nodeTree, textureType, matInfo):
 
 	furMapImage = getattr(furMapNode, "image", None)
 	if furMapImage is not None:
-		furMapImage.colorspace_settings.name = "Non-Color"
+		setImageColorSpace(furMapImage, "Non-Color")
 
 	uvNode = nodeTree.nodes.get("UVMap1Node")
 	tilingProp = matInfo["mPropDict"].get("Fur_Tiling")
@@ -1671,7 +1654,7 @@ def newSF6BodyDetailNode(nodeTree, textureType, matInfo):
 	if uniqueNode is not None:
 		uniqueImage = getattr(uniqueNode, "image", None)
 		if uniqueImage is not None:
-			uniqueImage.colorspace_settings.name = "Non-Color"
+			setImageColorSpace(uniqueImage, "Non-Color")
 
 		uniqueDecode, uniqueNormal = addDecodedNormal(nodeTree, uniqueNode)
 
@@ -1725,7 +1708,7 @@ def newSF6FaceDetailNode(nodeTree, textureType, matInfo):
 	
 	maskImage = getattr(maskNode, "image", None)
 	if maskImage is not None:
-		maskImage.colorspace_settings.name = "Non-Color"
+		setImageColorSpace(maskImage, "Non-Color")
 
 	maskSockets = getMaskChannelSockets(nodeTree, maskNode)
 
@@ -1761,7 +1744,7 @@ def newSF6FacialWrinkleNode(nodeTree, textureType, matInfo):
 		return imageNode
 	
 	matInfo["_sf6FacialWrinkleBuilt"] = True
-	image.colorspace_settings.name = "Non-Color"
+	setImageColorSpace(image, "Non-Color")
 
 	decodeNode = getBentNormalNodeGroup(nodeTree)
 	decodeNode.location = addLoc(imageNode, (300, 0))

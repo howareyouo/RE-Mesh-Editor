@@ -2,6 +2,7 @@
 import bpy
 from math import radians
 from mathutils import Matrix
+import textwrap
 
 from .gen_functions import textColors, splitNativesPath, raiseWarning
 from .naming import formatREMaterialObjectName, getREMeshMaterialName, parseMDFObjectNameMaterialName
@@ -25,8 +26,41 @@ def getPreferenceFlag(name, default = True):
 	except Exception:
 		return default
 
-def showMessageBox(message = "", title = "Message Box", icon = 'INFO'):
+# Image color spaces by Color Interop Forum ID (Blender 5.3+) so material and texture
+# setup keeps working when a project uses a non-default OpenColorIO configuration
+# (e.g. ACES), where the color space names differ. Older Blender falls back to names.
+IMAGE_COLORSPACE_INTEROP_IDS = {
+	"sRGB": "srgb_rec709_display",
+	"Non-Color": "data",
+}
 
+def setImageColorSpace(image, colorSpaceName):
+	"""Set an image's color space by name, using the interop ID on Blender 5.3+."""
+	settings = image.colorspace_settings
+	interopId = IMAGE_COLORSPACE_INTEROP_IDS.get(colorSpaceName)
+	if interopId is not None and hasattr(settings, "interop_id"):
+		try:
+			settings.interop_id = interopId
+			return
+		except (TypeError, ValueError):
+			pass
+	settings.name = colorSpaceName
+
+def addMultilineLabel(layout, text, wrapWidth = None):
+	"""Add a wrapping text block and return how many UI rows it occupies.
+
+	Uses label_multiline on Blender 5.3+; older versions get manually wrapped labels."""
+	if hasattr(layout, "label_multiline"):
+		layout.label_multiline(text = text)
+	else:
+		for line in text.splitlines():
+			for chunk in textwrap.wrap(line.strip(), width = wrapWidth):
+				layout.label(text = chunk)
+	if wrapWidth is None:
+		return max(1, len(text.splitlines()))
+	return sum(max(1, len(textwrap.wrap(line.strip(), width = wrapWidth))) for line in text.splitlines())
+
+def showMessageBox(message = "", title = "Message Box", icon = 'INFO'):
 	def draw(self, context):
 		self.layout.label(text = message)
 

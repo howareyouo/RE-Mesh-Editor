@@ -10,6 +10,7 @@ import sys
 import numpy as np
 from contextlib import contextmanager
 from ...gen_functions import raiseWarning
+from ...blender_utils import setImageColorSpace
 
 MARGIN = 512#Amount of pixels to stretch edges, prevents mipmapping issues
 
@@ -61,7 +62,7 @@ def _prepareBakeImage(imageName, imageXRes, imageYRes, colorspace, useExistingBa
                 img.scale(imageXRes,imageYRes)
         else:
             img = bpy.data.images.new(imageName,imageXRes,imageYRes)
-    img.colorspace_settings.name = colorspace
+    setImageColorSpace(img, colorspace)
     return img, skipBake
 
 def _bakeCore(rootNodes, img, nodePos, nodeName, bakeType, samples, adaptiveMin, bakeLabel,

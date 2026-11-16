@@ -54,6 +54,7 @@ def _preparePlaceholderImage(imageName, imageXRes, imageYRes, isData, colorspace
     Returns (img, generated) - generated is False when an existing bake was loaded.
     """
     import bpy
+    from ...blender_utils import setImageColorSpace
     bakePath = os.path.join(bakeDir, imageName + fileExtension)
     if useExistingBakes and os.path.isfile(bakePath):
         img = bpy.data.images.load(bakePath, check_existing=True)
@@ -63,7 +64,7 @@ def _preparePlaceholderImage(imageName, imageXRes, imageYRes, isData, colorspace
     else:
         img = bpy.data.images.new(imageName, imageXRes, imageYRes, is_data=isData)
         generated = True
-    img.colorspace_settings.name = colorspace
+    setImageColorSpace(img, colorspace)
     if alphaMode is not None:
         img.alpha_mode = alphaMode
     return img, generated

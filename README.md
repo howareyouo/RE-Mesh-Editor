@@ -79,7 +79,7 @@ This addon allows for importing and exporting of RE Engine mesh and mdf2 (materi
 Support for more games may be added in the future.
 
 ## Requirements
-* [Blender 4.3.2 or higher](https://www.blender.org/download/) (Blender 5.2.2 LTS recommended and tested)
+* [Blender 4.3.2 or higher](https://www.blender.org/download/) (Blender 5.3 tested, 5.4 alpha also works)
 
   
 **Not required but strongly recommended:**
