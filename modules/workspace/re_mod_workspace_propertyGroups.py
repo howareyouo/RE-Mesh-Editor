@@ -3,11 +3,7 @@ import bpy
 from bpy.props import (StringProperty,
 					   BoolProperty,
 					   IntProperty,
-					   FloatProperty,
-					   FloatVectorProperty,
 					   EnumProperty,
-					   PointerProperty,
-					   CollectionProperty,
 					   )
 
 from ..mdf.re_mdf_presets import reloadPresets

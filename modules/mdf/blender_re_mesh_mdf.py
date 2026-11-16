@@ -7,7 +7,7 @@ import glob
 import struct
 
 from mathutils import Vector
-from ..gen_functions import isLinux,resolveLinuxPath,fname,readUTF16String,DEBUG_MODE,debugprint
+from ..gen_functions import isLinux,resolveLinuxPath,fname,readUTF16String,DEBUG_MODE
 from ..blender_utils import arrangeNodeTree,showErrorMessageBox
 from ..tex.tex_paths import SearchRoot, TEX_EXTENSION, TEX_MATCH_VERSION, findTextureFile
 from .node_factories import addMathNode, addMixColorNode, addSeparateColor
@@ -18,7 +18,6 @@ def getAnisoInputName(nodeBSDF):
 			return inputName
 	return "Anisotropic"
 
-IMPORT_TRANSLUCENT = False # Disabled since it's not quite right yet
 #RE2 RT frosted glass: a transmission shader with a blur/clear approximation and
 #an optional unscaled FrostMask, replacing the flat principled output (ported from REME v0.73)
 def buildRE2FrostedGlass(matInfo, normalNode):
@@ -464,12 +463,6 @@ normalVertexColorTypeSet = set([
 	"NormalRoughnessMap_B",
 	"NormalRoughnessMap_G",
 	"NormalRoughnessMap_R",
-	])
-NRMRTypes = set([
-	"NormalReflactionMap",
-	"NormalRoughnessMap",
-	#"NormalRoughnessMap_R",
-	"NormalRoughnessMapArray",
 	])
 NRRTTypes = set([
 	"NormalRoughnessCavityMap",

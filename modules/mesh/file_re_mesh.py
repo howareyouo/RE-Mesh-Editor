@@ -47,7 +47,7 @@ from ..binary_struct import BinaryStruct, i16, nested, u16, u32, u64
 from .game_profile import ALL_PROFILES, DEFAULT_SKIN_WEIGHT_COUNT, VERSION_DD2, VERSION_DD2NEW
 from .mesh_versions import (MESH_FILE_MAGIC, MPLY_FILE_MAGIC, SIX_WEIGHT_GAMES,
                             SIX_WEIGHT_MESH_FILE_VERSIONS,
-                            VERSION_DR, VERSION_MHWILDS, VERSION_ONI2,
+                            VERSION_DR, VERSION_ONI2,
                             VERSION_PRAG, VERSION_RE8, VERSION_RE9, VERSION_SF6,
                             getNearestRemapVersion, isPragmataMeshFileVersion,
                             meshFileVersionToGameNameDict,

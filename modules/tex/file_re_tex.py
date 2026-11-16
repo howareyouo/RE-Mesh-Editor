@@ -2,11 +2,9 @@
 from io import BytesIO
 from ..gen_functions import raiseError, openFileRead, openFileWrite
 from ..gen_functions import read_uint, read_int, read_uint64,\
-    read_float, read_short, read_ushort, read_ubyte,\
-    read_unicode_string, read_byte,\
-    write_uint, write_int, write_uint64, write_float,\
-    write_short, write_ushort, write_ubyte, write_byte,\
-    write_unicode_string
+    read_ushort, read_ubyte,\
+    write_uint, write_int, write_uint64,\
+    write_ushort, write_ubyte
 from ..gdeflate.gdeflate import GDeflate
 from ..game_versions import gameNameToTexVersionDict
 from .format_ops import packetSizeData

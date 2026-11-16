@@ -5,9 +5,9 @@
 # module to add a game or change a game's versions.
 
 from .game_profile import (ALL_PROFILES,
-                           VERSION_DR, VERSION_KG, VERSION_MHWILDS, VERSION_MHS3, VERSION_MHRSB,
-                           VERSION_ONI2, VERSION_PRAG, VERSION_RE2, VERSION_RE3, VERSION_RE4,
-                           VERSION_RE7RT, VERSION_RE8, VERSION_RE9, VERSION_RERT, VERSION_SF6,
+                           VERSION_DR, VERSION_MHWILDS, VERSION_MHS3,
+                           VERSION_ONI2, VERSION_PRAG,
+                           VERSION_RE8, VERSION_RE9, VERSION_SF6,
                            profilesByFileVersion, profilesByInternalVersion, profilesByName)
 
 # Container magics and special internal versions (single source of truth; shared by

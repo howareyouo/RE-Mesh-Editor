@@ -14,7 +14,6 @@ from modules.mesh.file_re_mesh import (DEFAULT_MESH_FILE_VERSION, VERTEX_ELEMENT
 from modules.mesh.mesh_versions import (VERSION_PRAG, VERSION_SF6,
                                         getNearestRemapVersion,
                                         meshFileVersionToInternalVersionDict,
-                                        meshFileVersionToNewVersionDict,
                                         newVersionToMeshFileVersion)
 
 # The versions the header layouts are keyed by, i.e. the remapped versions
