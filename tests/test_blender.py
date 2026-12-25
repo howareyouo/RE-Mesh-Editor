@@ -387,7 +387,6 @@ def test_mdf_renamed_in_blender(tmpDir):
     compare against the MDF data in the scene, not a stale .mdf2 on disk.
     A stale disk MDF is simulated by stubbing findMDFPathFromMeshPath/readMDF to
     return the OLD material names; the live MDF collection holds the NEW names."""
-    import modules.mesh.blender_re_mesh as m
     import modules.mesh.blender_re_mesh_export as mex
     mex.showMessageBox = lambda *a, **k: None
 
@@ -448,7 +447,7 @@ def test_mdf_renamed_in_blender(tmpDir):
     try:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            result = m.exportREMeshFile(meshPath, dict(options))
+            result = mex.exportREMeshFile(meshPath, dict(options))
         out = buf.getvalue()
     finally:
         mex.findMDFPathFromMeshPath = originalFindMDF
@@ -943,7 +942,6 @@ def test_mesh_export_warning_uses_object_name(tmpDir):
     way the MDF writer does, otherwise a present material is reported as missing.
     The counterpart check is asserted too, so the warning cannot be "fixed" by silencing
     it."""
-    import modules.mesh.blender_re_mesh as m
     import modules.mesh.blender_re_mesh_export as mex
     mex.showMessageBox = lambda *a, **k: None
     # The mesh exporter only prints its warning dict when this is on, so the
@@ -965,7 +963,7 @@ def test_mesh_export_warning_uses_object_name(tmpDir):
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            result = m.exportREMeshFile(meshPath, dict(options))
+            result = mex.exportREMeshFile(meshPath, dict(options))
         out = buf.getvalue()
     finally:
         mex.ENABLE_EXPORT_WARNINGS = originalEnableWarnings
@@ -1018,7 +1016,7 @@ def makeFakeDDS(width, height):
 
 def test_streaming_tex(tmpDir):
     from modules.dds.file_dds import DDSFile
-    from modules.tex.blender_re_tex import convertTexDDSList
+    from modules.tex.re_tex_utils import convertTexDDSList
     from modules.tex.file_re_tex import RE_TexFile
 
     inDir = os.path.join(tmpDir, "in")
@@ -1071,7 +1069,6 @@ def test_streaming_tex(tmpDir):
 
 # ---------------------------------------------------------------- 4. Occlusion import branch
 def test_occlusion_import():
-    import modules.mesh.blender_re_mesh as m
     from modules.mesh.blender_re_mesh_import import importLODGroup
     from modules.mesh.blender_re_mesh_utils import createMaterialDict
     from modules.mesh.re_mesh_parse import ParsedREMesh, LODLevel, VisconGroup, SubMesh
@@ -1116,7 +1113,6 @@ def test_import_meshbuffer_numpy():
     """Parsed meshes carry numpy buffers; the import hot path must accept them
     without truth-value errors (`arr or []` raises on array truthiness)."""
     import numpy as np
-    import modules.mesh.blender_re_mesh as m
     from modules.mesh.blender_re_mesh_import import importLODGroup
     from modules.mesh.blender_re_mesh_utils import createMaterialDict
     from modules.mesh.re_mesh_parse import ParsedREMesh, LODLevel, VisconGroup, SubMesh
@@ -1719,6 +1715,65 @@ def test_load_material_textures_iterates_all_entries():
     check("plain mask maps do not set the vertex color flag", hasVertexColor is False)
 
 
+def test_review_regressions(tmpDir):
+    """Regressions for review fixes: export guards, find/replace planner and row index, path checks."""
+    import importlib
+    import types
+    from modules.sfur.blender_re_sfur import exportSFurFile
+    from modules.fbxskel.blender_re_fbxskel import exportFBXSkelFile
+    check("SFur export reports False for missing target collection",
+          exportSFurFile(os.path.join(tmpDir, "missing.sfur.23"), "NoSuchReviewCollection") is False)
+    check("FBXSkel export reports False for missing target armature",
+          exportFBXSkelFile(os.path.join(tmpDir, "missing.fbxskel.25"), "NoSuchReviewArmature") is False)
+
+    re_mdf_ops = importlib.import_module("RE-Mesh-Editor.modules.mdf.re_mdf_operators")
+    re_mesh_pg = importlib.import_module("RE-Mesh-Editor.modules.mesh.re_mesh_propertyGroups")
+    findReplace = bpy.context.window_manager.re_mdf_findreplace
+    oldRows = [(item.findValue, item.replaceValue) for item in findReplace.findReplaceList]
+    oldAll = findReplace.replaceAllMaterials
+    try:
+        clearSceneObjectsAndCollections()
+        mdfCol = bpy.data.collections.new("ReviewTmp.mdf2")
+        mdfCol["~TYPE"] = "RE_MDF_COLLECTION"
+        bpy.context.scene.collection.children.link(mdfCol)
+        obj = addMDFMaterialObject(mdfCol, "Material 00 (ReviewMat)", "ReviewMat")
+        addTextureBinding(obj, "ALBD", "character/hero/foo.tex")
+        addTextureBinding(obj, "ALBD", "character/hero/bar.tex")
+        bpy.context.view_layer.objects.active = obj
+        findReplace.findReplaceList.clear()
+        findReplace.replaceAllMaterials = False
+        for findVal, replaceVal in (("foo", "bar"), ("bar", "baz")):
+            item = findReplace.findReplaceList.add()
+            item.findValue = findVal
+            item.replaceValue = replaceVal
+        re_mdf_ops.update_findReplaceCount(findReplace, bpy.context)
+        check("find/replace preview matches sequential replace count",
+              findReplace.instanceCount == 3, str(findReplace.instanceCount))
+        result = bpy.ops.re_mdf.find_replace_remove_item(index=0)
+        check("find/replace remove deletes requested row index",
+              result == {'FINISHED'} and [i.findValue for i in findReplace.findReplaceList] == ["bar"],
+              str(result))
+        bpy.ops.re_mdf.find_replace_remove_item(index=0)
+        result = bpy.ops.re_mdf.find_replace_remove_item(index=0)
+        check("find/replace remove handles empty list and resets count",
+              result == {'FINISHED'} and len(findReplace.findReplaceList) == 0 and findReplace.instanceCount == 0)
+    finally:
+        bpy.context.view_layer.objects.active = None
+        findReplace.replaceAllMaterials = oldAll
+        findReplace.findReplaceList.clear()
+        for findVal, replaceVal in oldRows:
+            item = findReplace.findReplaceList.add()
+            item.findValue = findVal
+            item.replaceValue = replaceVal
+
+    badNs = types.SimpleNamespace(path=r"F:\mods.v2\foo")
+    re_mesh_pg.update_relPathToAbs(badNs, None)
+    check("export path in dotted folder without version is invalid", badNs.invalid is True)
+    versionedNs = types.SimpleNamespace(path=r"F:\mods.v2\foo.mesh.221108797")
+    re_mesh_pg.update_relPathToAbs(versionedNs, None)
+    check("versioned export path in dotted folder is valid", versionedNs.invalid is False)
+
+
 def main():
     tmpDir = tempfile.mkdtemp(prefix="remeshtest_")
     test_addon_props()
@@ -1802,6 +1857,10 @@ def main():
         test_load_material_textures_iterates_all_entries()
     except Exception:
         check("material texture iteration test crashed", False, traceback.format_exc())
+    try:
+        test_review_regressions(tmpDir)
+    except Exception:
+        check("review regression test crashed", False, traceback.format_exc())
 
     print("\n================================")
     if FAILURES:

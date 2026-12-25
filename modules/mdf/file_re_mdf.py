@@ -2,7 +2,7 @@
 import os
 import struct
 
-from ..gen_functions import raiseWarning,openFileRead,openFileWrite,StringTableBuilder,parseFileVersion,read_uint,read_int,read_uint64,read_unicode_string,write_uint,write_int,write_uint64,write_unicode_string,debugprint
+from ..gen_functions import raiseWarning,openFileRead,openFileWrite,StringTableBuilder,parseFileVersion,read_uint,read_int,read_uint64,read_unicode_string,write_uint,write_int,write_uint64,debugprint,readUTF16String,DEBUG_MODE
 from ..hashing.mmh3.pymmh3 import hashUTF8,hashUTF16
 from ..binary_struct import BinaryStruct,u32,u16,u64,i32,skip
 import ctypes
@@ -92,6 +92,34 @@ class MDFFlagsB(ctypes.Union):
 					("flagValues",    MDFFlagsB_bits ),
 					("asInt32", c_int32)
 				]
+
+def flagPropertiesFromInts(flagIntValue, flagIntValueB):
+	"""Return {field_name: value} for all MDF flag bitfields from two 32-bit flag ints."""
+	flags = MDFFlags()
+	flagsB = MDFFlagsB()
+	flags.asInt32 = ctypes.c_int32(flagIntValue & 0xFFFFFFFF).value
+	flagsB.asInt32 = ctypes.c_int32(flagIntValueB & 0xFFFFFFFF).value
+	values = {}
+	for union in (flags, flagsB):
+		for field_name, field_type, bit_width in union.flagValues._fields_:
+			if bit_width == 1:
+				values[field_name] = 1 if getattr(union.flagValues, field_name) else 0
+			else:
+				values[field_name] = getattr(union.flagValues, field_name) & ((1 << bit_width) - 1)
+	return values
+
+def flagIntsFromProperties(valueMapping):
+	"""Return (flagIntValue, flagIntValueB) as signed 32-bit ints from a flag field mapping."""
+	flags = MDFFlags()
+	flagsB = MDFFlagsB()
+	flags.asInt32 = 0
+	flagsB.asInt32 = 0
+	for union in (flags, flagsB):
+		for field_name, field_type, bit_width in union.flagValues._fields_:
+			if field_name in valueMapping:
+				setattr(union.flagValues, field_name, int(valueMapping[field_name]))
+	return flags.asInt32, flagsB.asInt32
+
 class MDFHeader(BinaryStruct):
 	_fields_ = [
 		u32("magic"),u16("version"),u16("materialCount"),u64("materialFlags"),
@@ -396,6 +424,7 @@ class MDFFile():
 		self.Header = MDFHeader()
 		self.materialList = []
 		self._stringTable = None#Built by recalculateHashesAndOffsets during writing
+		self._stringTableOffset = 0#Absolute offset of the string table, set by recalculateHashesAndOffsets
 	def read(self,file,version):
 		self.Header.read(file)
 		debugprint(self.Header)
@@ -489,22 +518,22 @@ class MDFFile():
 		for material in self.materialList:
 			for prop in material.propertyList:
 				prop.propNameOffset = stringTableStartOffset + stringTable.add_shared_alloc(prop.propName)
-		if gpbfEntriesSize != 0:
-			for material in self.materialList:
-				material.GPBFBufferNameCount = len(material.gpbfBufferNameList)
-				material.GPBFBufferPathCount = material.GPBFBufferNameCount
-				material.GPUBufferOffset = currentGPBFOffset
-				currentGPBFOffset += ((material.GPBFBufferNameCount*2) * self.sizeData.GPBF_ENTRY_SIZE)
-				for index, entry in enumerate(material.gpbfBufferNameList):
-					entry.nameUTF16Hash = hashUTF16(entry.name)
-					entry.nameUTF8Hash = hashUTF8(entry.name)
-					entry.nameOffset = stringTableStartOffset + stringTable.add_shared_alloc(entry.name)
-					
-					pathEntry = material.gpbfBufferPathList[index]
-					
-					pathEntry.nameOffset = stringTableStartOffset + stringTable.add_shared_alloc(pathEntry.name)
+		for material in self.materialList:
+			material.GPBFBufferNameCount = len(material.gpbfBufferNameList)
+			material.GPBFBufferPathCount = len(material.gpbfBufferPathList)
+			material.GPUBufferOffset = currentGPBFOffset
+			currentGPBFOffset += ((material.GPBFBufferNameCount*2) * self.sizeData.GPBF_ENTRY_SIZE)
+			for index, entry in enumerate(material.gpbfBufferNameList):
+				entry.nameUTF16Hash = hashUTF16(entry.name)
+				entry.nameUTF8Hash = hashUTF8(entry.name)
+				entry.nameOffset = stringTableStartOffset + stringTable.add_shared_alloc(entry.name)
+
+				pathEntry = material.gpbfBufferPathList[index]
+
+				pathEntry.nameOffset = stringTableStartOffset + stringTable.add_shared_alloc(pathEntry.name)
 
 		self._stringTable = stringTable
+		self._stringTableOffset = stringTableStartOffset
 		#stringTableSize = list(stringOffsetDict.items())[-1][1] + len(list(stringOffsetDict.items())[-1][0])*2 +2
 		#stringTableSize = stringTableSize + getPaddingAmount(stringTableStartOffset+stringTableSize, 16)
 		
@@ -516,10 +545,7 @@ class MDFFile():
 			#print(propDataBlockOffsetList[index])
 			material.propHeadersOffset = propertyEntryStartOffset + propHeaderOffsetList[index]
 			material.texHeadersOffset = textureEntryStartOffset + texHeaderOffsetList[index]
-			#Always the recalculated block position: a value left over from an earlier write at
-			#another version would otherwise survive (versions below 19 never store it) and
-			#point the GPBF block at the wrong place in this file.
-			material.GPUBufferOffset = currentGPBFOffset
+			#GPUBufferOffset was already set per material to its own GPBF block start above
 			material.propDataOffset = propDataStartOffset + propDataBlockOffsetList[index]
 			
 		currentMMTRSOffset = currentPropDataBlockOffset + propDataStartOffset
@@ -568,10 +594,7 @@ class MDFFile():
 				material.gpbfBufferPathList[i].write(file)
 		#Write string table
 		print("Writing Strings")
-		"""
-		for string in sorted(list(stringOffsetDict.items()),key = lambda item: item[1]):
-			write_unicode_string(file, string[0])
-		"""
+		file.seek(self._stringTableOffset)
 		self._stringTable.write(file)
 		#Loop over materials one last time to write property values
 		
@@ -687,3 +710,234 @@ def writeMDF(mdfFile,filepath):
 			f"names version {version}.\nWriting the version {version} layout, which may not match the game.")
 	with openFileWrite(filepath) as file:
 		mdfFile.write(file,version)
+
+
+SF6_CMD_TYPES = (
+	0xF3356698, # BlendRate
+	0x982FBF08, # Roughness
+	0x2C5538DD, # Metalness
+	0xAC2691C9, # ColorOption
+	0x123A0E06, # CustomizeColorData
+)
+
+def sf6CMDLookupPaths(meshPath, cmdIndex=1, costumeIndex=None):
+	if meshPath is None or ".mesh" not in meshPath:
+		return None
+
+	meshRoot = meshPath.split(".mesh", 1)[0]
+	meshDir = os.path.dirname(meshRoot)
+	meshCostumeDir = os.path.dirname(meshDir)
+	characterDir = os.path.dirname(meshCostumeDir)
+	characterName = os.path.basename(characterDir)
+	meshCostumeName = os.path.basename(meshCostumeDir)
+
+	if meshCostumeName == "000" and costumeIndex is not None:
+		costumeName = str(costumeIndex).zfill(3)
+	else:
+		costumeName = meshCostumeName
+
+	cmdSuffix = f"_cmd_{str(cmdIndex).zfill(3)}.user.2"
+	cmdDir = os.path.join(characterDir, costumeName)
+
+	# Standard SF6 character CMD layout
+	cmdBaseName = f"{characterName}_{costumeName}{cmdSuffix}"
+	cmdPath = os.path.join(cmdDir, cmdBaseName)
+	return cmdPath, cmdDir, cmdSuffix
+
+def findSF6CMDUserPath(meshPath, cmdIndex=1, costumeIndex=None):
+	paths = sf6CMDLookupPaths(meshPath, cmdIndex, costumeIndex)
+	if paths is None:
+		return None
+	cmdPath, cmdDir, cmdSuffix = paths
+
+	if os.path.isfile(cmdPath):
+		return cmdPath
+
+	# Allow alternative filenames, remain inside selected costume
+	suffixLower = cmdSuffix.lower()
+	try:
+		matches = sorted(entry.path for entry in os.scandir(cmdDir) if entry.is_file() and entry.name.lower().endswith(suffixLower))
+	except OSError:
+		matches = []
+
+	if matches:
+		return matches[0]
+
+	return None
+
+def parseSF6CMDMaterialMap(data):
+	materialMap = {}
+
+	rszBase = data.find(b"RSZ\x00")
+	if data[:4] != b"USR\x00" or rszBase == -1:
+		return materialMap
+
+	u32 = lambda offset: struct.unpack_from("<I", data, offset)[0]
+	u64 = lambda offset: struct.unpack_from("<Q", data, offset)[0]
+	f32 = lambda offset: struct.unpack_from("<f", data, offset)[0]
+
+	instanceCount = u32(rszBase + 0x0C)
+	instanceInfoOffset = rszBase + u64(rszBase + 0x18)
+	dataOffset = rszBase + u64(rszBase + 0x20)
+
+	instanceTypes = [
+		u32(instanceInfoOffset + index * 8)
+		for index in range(instanceCount)
+	]
+
+	colorRecords = {}
+
+	# Scan for the 5 consecutive type instances that make up one customize color entry
+	for offset in range(dataOffset, len(data) - 47, 4):
+		blendRef = u32(offset + 24)
+		roughRef = u32(offset + 28)
+		metalRef = u32(offset + 32)
+		optionRef = u32(offset + 44)
+		colorRef = optionRef + 1
+
+		refs = (blendRef, roughRef, metalRef, optionRef, colorRef)
+		if not all(0 < ref < instanceCount for ref in refs):
+			continue
+		if refs != tuple(range(blendRef, blendRef + 5)):
+			continue
+		if tuple(instanceTypes[ref] for ref in refs) != SF6_CMD_TYPES:
+			continue
+
+		enableFlags = (u32(offset), u32(offset + 8), u32(offset + 16), u32(offset + 36))
+		if not all(flag in (0, 1) for flag in enableFlags):
+			continue
+
+		colorRecords[colorRef] = {
+			"offset": offset,
+			"colorEnabled": enableFlags[3],
+			"color": tuple(data[offset + 40:offset + 44]),
+			"blendRate": (enableFlags[0], f32(offset + 4)),
+			"roughness": (enableFlags[1], f32(offset + 12)),
+			"metalness": (enableFlags[2], f32(offset + 20)),
+		}
+
+	# Then match material names to their color record arrays
+	for lengthOffset in range(dataOffset, len(data) - 12, 4):
+		charCount = u32(lengthOffset)
+		if not 1 < charCount < 256:
+			continue
+
+		nameOffset = lengthOffset + 4
+		stringEnd = nameOffset + charCount * 2
+		arrayOffset = (stringEnd + 3) & ~3
+
+		if arrayOffset + 4 > len(data):
+			continue
+		if data[stringEnd - 2:stringEnd] != b"\x00\x00":
+			continue
+
+		colorCount = u32(arrayOffset)
+
+		if not 1 <= colorCount <= 8:
+			continue
+		if arrayOffset + 4 + colorCount * 4 > len(data):
+			continue
+
+		try:
+			materialName = readUTF16String(data, nameOffset, "SF6 CMD material name")[0]
+		except ValueError:
+			continue
+
+		if not materialName or not all(32 <= ord(char) <= 126 for char in materialName):
+			continue
+
+		colorRefs = [u32(arrayOffset + 4 + index * 4) for index in range(colorCount)]
+		if all(ref in colorRecords for ref in colorRefs):
+			materialMap[materialName] = [colorRecords[ref] for ref in colorRefs]
+
+	if DEBUG_MODE:
+		print(
+			f"[SF6 CMD] Parsed {len(materialMap)} material clusters, "
+			f"{len(colorRecords)} customize colors."
+		)
+
+	return materialMap
+
+def getSF6CMDMaterialMap(cmdPath):
+	if cmdPath is None or not os.path.isfile(cmdPath):
+		return {}
+
+	with open(cmdPath, "rb") as file:
+		data = file.read()
+
+	return parseSF6CMDMaterialMap(data)
+
+def sf6RGBToLinear(value):
+	value = value / 255.0
+	if value <= 0.04045:
+		return value / 12.92
+	return ((value + 0.055) / 1.055) ** 2.4
+
+def applySF6CMDMaterial(materialName, materialMap, propDict, meshPath=None, caseInsensitiveMap=None, meshPathParts=None):
+	colorIndexMap = (0, 1, 2, 3, 4, 5, 6, 7)
+
+	cmdMaterialName = materialName
+	matchType = "exact"
+
+	if cmdMaterialName not in materialMap:
+		caseInsensitiveMaterialMap = caseInsensitiveMap if caseInsensitiveMap is not None else {
+			name.casefold(): name for name in materialMap
+		}
+
+		caseMatchedName = caseInsensitiveMaterialMap.get(
+			materialName.casefold()
+		)
+
+		if caseMatchedName is not None:
+			cmdMaterialName = caseMatchedName
+			matchType = "case-insensitive"
+
+	records = materialMap.get(cmdMaterialName, [])
+
+	# C. Viper's scalp is Head00 slot 4, but its intended tint comes from hair slot 0.
+	#Keep this hardcoded patch isolated so it can be reverted when real data says otherwise.
+	meshPathParts = meshPathParts if meshPathParts is not None else {
+		part.casefold()
+		for part in os.path.normpath(meshPath).split(os.sep)
+	} if meshPath else set()
+	if (
+		"esf030" in meshPathParts
+		and materialName.casefold() == "esf_head00"
+		and len(records) > 4
+	):
+		hairRecords = materialMap.get("esf_hair", [])
+		if hairRecords:
+			records = [record.copy() for record in records]
+			records[4] = records[4].copy()
+			records[4]["color"] = hairRecords[0]["color"]
+			if DEBUG_MODE:
+				print("[SF6 CMD] scalp: esf_Head00 slot 4 <- esf_hair slot 0")
+
+	if records and DEBUG_MODE:
+		print(f"[SF6 CMD] {matchType}: {materialName} -> {cmdMaterialName}")
+	elif any(name.startswith("CustomizeColor_") for name in propDict) and DEBUG_MODE:
+		print(f"[SF6 CMD] no override, using MDF defaults: {materialName}")
+
+	for recordIndex, record in enumerate(records):
+		colorIndex = colorIndexMap[recordIndex]
+		colorProp = f"CustomizeColor_{colorIndex}"
+
+		if colorProp in propDict:
+			r, g, b, a = record["color"]
+			propDict[colorProp].propValue = [
+				sf6RGBToLinear(r),
+				sf6RGBToLinear(g),
+				sf6RGBToLinear(b),
+				a / 255.0,
+			]
+
+		optionProps = (
+			("blendRate", f"CustomizeColor_{colorIndex}_BlendRate"),
+			("roughness", f"CustomizeRoughness_{colorIndex}"),
+			("metalness", f"CustomizeMetal_{colorIndex}"),
+		)
+
+		for recordKey, propName in optionProps:
+			enabled, value = record[recordKey]
+			if enabled and propName in propDict:
+				propDict[propName].propValue = [value]

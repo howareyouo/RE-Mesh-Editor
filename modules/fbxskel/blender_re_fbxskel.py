@@ -1,7 +1,7 @@
 import os
 import bpy
 from mathutils import Vector,Quaternion,Matrix
-from ..blender_utils import setAssetPathFromFilePath, rotate90Matrix, rotateNeg90Matrix
+from ..blender_utils import setAssetPathFromFilePath, rotate90Matrix, rotateNeg90Matrix, applyArmatureRotate90
 from ..gen_functions import parseFileVersion
 from .file_re_fbxskel import readFBXSkel,writeFBXSkel,FBXSkelFile,BoneEntry
 
@@ -56,84 +56,68 @@ def importFBXSkelFile(filePath):
 	#Set color
 	for bone in armatureData.bones:
 		bone.color.palette = "THEME01"#Change bone color to make it visually different from a mesh armature
-	prevSelection = bpy.context.selected_objects
-	for obj in prevSelection:
-		obj.select_set(False)
-	
-	armatureObj.matrix_world = armatureObj.matrix_world @ rotate90Matrix
-	armatureObj.select_set(True)
-	bpy.ops.object.transform_apply(location = False,rotation = True,scale = False)
-	for bone in fbxSkelFile.boneEntryList:#Apply scale to pose bones since scale can't be applied to edit bones
-		armaturePoseBone = armatureObj.pose.bones[bone.boneName]
-		armaturePoseBone.scale = bone.scale
-		armaturePoseBone["useSegmentScaling"] = bone.segmentScaling
-	armatureObj.select_set(False)
-	
-	for obj in prevSelection:
-		obj.select_set(True)
-	
+	applyArmatureRotate90(armatureObj, lambda: _applyPoseScales(armatureObj, fbxSkelFile.boneEntryList))
 	bpy.context.view_layer.objects.active = armatureObj
 	return armatureObj
 
+def _applyPoseScales(armatureObj, boneEntryList):
+	for bone in boneEntryList:#Apply scale to pose bones since scale can't be applied to edit bones
+		armaturePoseBone = armatureObj.pose.bones[bone.boneName]
+		armaturePoseBone.scale = bone.scale
+		armaturePoseBone["useSegmentScaling"] = bone.segmentScaling
+
 
 #FBXSKEL EXPORT
+def _mirrorBoneName(name):
+	if name.startswith("L_"):
+		return "R"+name[1:]
+	if name.startswith("R_"):
+		return "L"+name[1:]
+	if name.endswith("_L"):
+		return name[:-1]+"R"
+	if name.endswith("_R"):
+		return name[:-1]+"L"
+	return name
+
 def exportFBXSkelFile(filepath,targetArmature,usePose=True):
-	fbxSkelFile = FBXSkelFile()
 	armatureObj = bpy.data.objects.get(targetArmature,None)
-	if armatureObj != None and armatureObj.type == "ARMATURE":
-		print(f"Armature: {armatureObj.name}")
-		exportArmatureData = armatureObj.data.copy()
+	if armatureObj is None or armatureObj.type != "ARMATURE":
+		return False
+	fbxSkelFile = FBXSkelFile()
+	print(f"Armature: {armatureObj.name}")
+	exportArmatureData = armatureObj.data.copy()
+	try:
 		exportArmatureData.transform(rotateNeg90Matrix @ armatureObj.matrix_world)
 		boneIndexDict = {bone.name: index for index, bone in enumerate(armatureObj.data.bones)}
-		#print(boneIndexDict)
 		for bone in exportArmatureData.bones:
 			parsedBone = BoneEntry()
 			#Get hierarchy
 			parsedBone.boneName = bone.name
 			parsedBone.boneIndex = boneIndexDict[bone.name]
-			
-			if bone.name.startswith("L_") :
-				if "R"+bone.name[1::] in armatureObj.data.bones:
-					parsedBone.boneIndex = boneIndexDict["R"+bone.name[1::]]
-				
-			elif bone.name.startswith("R_"):
-				if "L"+bone.name[1::] in armatureObj.data.bones:
-					parsedBone.boneIndex = boneIndexDict["L"+bone.name[1::]]
-			
-			elif bone.name.endswith("_L"):
-				if bone.name[:-1]+"R" in armatureObj.data.bones:
-					parsedBone.boneIndex = boneIndexDict[bone.name[:-1]+"R"]
-			elif bone.name.endswith("_R"):
-				if bone.name[:-1]+"L" in armatureObj.data.bones:
-					parsedBone.boneIndex = boneIndexDict[bone.name[:-1]+"L"]
-			
-			
-			if bone.parent != None:
-				parsedBone.parentIndex = boneIndexDict[bone.parent.name]
-				for childBone in bone.parent.children:
-					if childBone.name != bone.name and boneIndexDict[bone.name] < boneIndexDict[childBone.name]:
-						parsedBone.nextSiblingIndex = boneIndexDict[childBone.name]
-						break
-			else:
-				parsedBone.parentIndex = -1
-			
-			if armatureObj.pose.bones[bone.name].get("useSegmentScaling",None):
-				parsedBone.segmentScaling = armatureObj.pose.bones[bone.name].get("useSegmentScaling")
+
+			mirrorName = _mirrorBoneName(bone.name)
+			if mirrorName in armatureObj.data.bones:
+				parsedBone.boneIndex = boneIndexDict[mirrorName]
+
+			parsedBone.parentIndex = boneIndexDict[bone.parent.name] if bone.parent else -1
+
+			poseBone = armatureObj.pose.bones[bone.name]
+			if poseBone.get("useSegmentScaling",None):
+				parsedBone.segmentScaling = poseBone.get("useSegmentScaling")
 			#Get matrices
-			
+
 			if bone.parent != None:
 				mat = exportArmatureData.bones[bone.parent.name].matrix_local.inverted() @ exportArmatureData.bones[bone.name].matrix_local
 			else:
 				mat = armatureObj.matrix_world @ exportArmatureData.bones[bone.name].matrix_local
 			if usePose:
-				mat = mat @ armatureObj.pose.bones[bone.name].matrix_basis
+				mat = mat @ poseBone.matrix_basis
 			transform,rotation,scale = mat.decompose()
 			parsedBone.translation = transform
 			parsedBone.rotation = (rotation[1],rotation[2],rotation[3],rotation[0])
 			parsedBone.scale = scale
 			fbxSkelFile.boneEntryList.append(parsedBone)
-			
-		if exportArmatureData != None:
-			bpy.data.armatures.remove(exportArmatureData)
 		writeFBXSkel(fbxSkelFile, filepath)
+	finally:
+		bpy.data.armatures.remove(exportArmatureData)
 	return True

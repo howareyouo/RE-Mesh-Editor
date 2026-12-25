@@ -6,10 +6,9 @@ from ..blender_utils import showErrorMessageBox,showMessageBox,getAddonPreferenc
 from bpy.types import Operator,OperatorFileListElement
 from bpy_extras.io_utils import ImportHelper
 from bpy.props import StringProperty,CollectionProperty
-from .file_re_tex import getTexVersionFromGameName
-from .blender_re_tex import convertTexDDSList
+from ..game_versions import texVersionForGame
 from .re_tex_propertyGroups import PNGConversionEntryPropertyGroup
-from .re_tex_utils import ImageListToDDS
+from .re_tex_utils import ImageListToDDS,convertTexDDSList,gdeflateLevelForPreference,defaultDDSCompressionType,DEFAULT_GDEFLATE_LEVEL
 from .tex_paths import getStreamingTexturePath
 
 import shutil
@@ -108,7 +107,7 @@ class WM_OT_PNGToTexConversionWindow(Operator):
 		convertedDDSList = []
 		ddsTexList = []
 		for file in self.files:
-			if file.name.endswith(".dds") or ".tex." in file.name:
+			if file.name.lower().endswith(".dds") or ".tex." in file.name.lower():
 				ddsTexList.append(file.name)
 				
 		if len(self.fileList_items) != 0:
@@ -127,12 +126,14 @@ class WM_OT_PNGToTexConversionWindow(Operator):
 				#print(f"Added {ddsPath} to list")
 				ddsTexList.append(os.path.split(ddsPath)[1])
 		
-		#Find preferences to check tex conversion filetype setting
+		#Read preferences once on the main thread before handing values to worker threads
 		texToPNG = False
 		preferences = getAddonPreferences()
 		if preferences is not None:
 			texToPNG = preferences.convertTexToPNG
-		successCount,failCount = convertTexDDSList(fileNameList = ddsTexList,inDir = self.directory, outDir = self.outDir, gameName = bpy.context.scene.re_mdf_toolpanel.activeGame,createStreamingTex = self.createStreamingTex,texToPNG = texToPNG)
+		compressionLevel = gdeflateLevelForPreference(preferences.texGDeflateLevel) if preferences is not None else DEFAULT_GDEFLATE_LEVEL
+		gameName = self.gameName if self.gameName else context.scene.re_mdf_toolpanel.activeGame
+		successCount,failCount = convertTexDDSList(fileNameList = ddsTexList,inDir = self.directory, outDir = self.outDir, gameName = gameName,createStreamingTex = self.createStreamingTex,texToPNG = texToPNG,compressionLevel = compressionLevel)
 		
 		#Delete converted dds files after converting to tex
 		for ddsPath in convertedDDSList:
@@ -148,28 +149,23 @@ class WM_OT_PNGToTexConversionWindow(Operator):
 		return {'FINISHED'}
 	@classmethod
 	def poll(self,context):
-		return bpy.context.scene is not None
+		return context.scene is not None
 	
 	def invoke(self, context, event):
 		self.fileList_items.clear()
 		
 		#For displaying version in UI
-		gameName = bpy.context.scene.re_mdf_toolpanel.activeGame
+		gameName = context.scene.re_mdf_toolpanel.activeGame
 		self.gameName = str(gameName)
-		if gameName != -1 and getTexVersionFromGameName(gameName) != -1:
-			self.texVersion = str(getTexVersionFromGameName(gameName))
+		version = texVersionForGame(gameName)
+		self.texVersion = "" if version == -1 else str(version)
 		supportedImageExtensions = set([".png",".tga",".tif",".tiff"])
 		if self.directory != "":
-			pngList = []
 			for file in self.files:
-				if os.path.splitext(file.name)[1] in supportedImageExtensions:
+				if os.path.splitext(file.name)[1].lower() in supportedImageExtensions:
 					item = self.fileList_items.add()
 					item.fileName = file.name
-					lowerFileName = item.fileName.lower()
-					if "_alb" in lowerFileName or "_emi." in lowerFileName:
-						item.ddsCompressionType = "BC7_UNORM_SRGB"
-					else:
-						item.ddsCompressionType = "BC7_UNORM"
+					item.ddsCompressionType = defaultDDSCompressionType(item.fileName)
 		
 		if len(self.fileList_items) == 0:
 			self.skipPrompt = True
@@ -213,11 +209,6 @@ class WM_OT_ConvertFolderToTex(Operator):
 	   description = "Creates a companion streaming tex file containing the high resolution mipmaps",
 	   default = False)
 	def execute(self, context):
-		texVersion = 28
-		gameName = bpy.context.scene.re_mdf_toolpanel.activeGame
-		if gameName != -1 and getTexVersionFromGameName(gameName) != -1:
-			texVersion = getTexVersionFromGameName(gameName)
-		
 		supportedImageExtensions = set([".png",".tga",".tif",".tiff",".dds"])
 		#TODO Add streaming texture generation, should also be doable with texconv's resize option
 		texDir = os.path.realpath(bpy.context.scene.re_mdf_toolpanel.textureDirectory)
@@ -228,7 +219,7 @@ class WM_OT_ConvertFolderToTex(Operator):
 		if os.path.isdir(texDir):
 			fileList = []
 			for entry in os.scandir(texDir):
-				if entry.is_file() and os.path.splitext(entry.name)[1] in supportedImageExtensions:
+				if entry.is_file() and os.path.splitext(entry.name)[1].lower() in supportedImageExtensions:
 					fileEntry = dict()
 					fileEntry["name"] = entry.name
 					fileList.append(fileEntry)

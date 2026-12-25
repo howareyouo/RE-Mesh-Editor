@@ -15,7 +15,7 @@ def parseREMeshGroupID(name):
 	"""Extract the Group_N number from an RE mesh object name.
 	Returns 0 if the name doesn't contain a valid Group_ token."""
 	try:
-		return int(name.split("Group_")[1].split("_")[0])
+		return int(name.split("Group_", 2)[1].split("_", 1)[0])
 	except (IndexError, ValueError):
 		return 0
 
@@ -29,14 +29,23 @@ def stripBlenderUserSuffix(name):
 	return re.sub(r"\.\d{3}$", "", name)
 
 
+def materialNamesByStrippedName(materialNames):
+	"""Group original material names by stripBlenderUserSuffix(name), preserving input order."""
+	grouped = {}
+	for name in materialNames:
+		grouped.setdefault(stripBlenderUserSuffix(name), []).append(name)
+	return grouped
+
+
 def parseREMeshObjectMaterialName(objectName):
 	"""Extract the RE material name from the "__" suffix of a mesh object name.
 
 	"LOD_0_Group_0_Sub_0__Shirts_Mat.001" -> "Shirts_Mat" (material names never
 	contain "__"). Returns "" when the name has no "__" material suffix."""
-	if "__" not in objectName:
+	_, sep, materialName = objectName.partition("__")
+	if not sep:
 		return ""
-	return stripBlenderUserSuffix(objectName.split("__", 1)[1]).strip()
+	return stripBlenderUserSuffix(materialName).strip()
 
 
 def resolveREMeshMaterialName(objectName, blenderMaterialName, useBlenderMaterialName = False, fallback = "NO_MATERIAL"):
@@ -75,9 +84,10 @@ def replaceREMeshMaterialSuffix(objectName, materialName):
 	Only the part after the first "__" is replaced, so the "[LOD_N_]Group_<G>_Sub_<S>"
 	prefix is kept byte-for-byte, including hand-edited numbering or LOD/shadow
 	variants. Returns the name unchanged when it carries no material suffix."""
-	if "__" not in objectName:
+	prefix, sep, _ = objectName.partition("__")
+	if not sep:
 		return objectName
-	return objectName.split("__", 1)[0] + "__" + materialName
+	return prefix + "__" + materialName
 
 
 def formatREMaterialObjectName(base, index, materialName):
@@ -138,6 +148,15 @@ def normalizeREMaterialName(name, stripSuffix = True):
 # mesh object name and the MDF material entries. These are the rules a rename of it follows,
 # kept free of bpy so the mesh side, the MDF side and the tests share one definition.
 
+def _materialNameTokenIssue(strippedName):
+	"""Classify an already-stripped material name: "empty", "sep" (contains "__"), or None."""
+	if strippedName == "":
+		return "empty"
+	if "__" in strippedName:
+		return "sep"
+	return None
+
+
 def getMaterialNameRenameError(materialNameList, oldMaterialName, newMaterialName):
 	"""Return a reason a material can't be renamed to newMaterialName, else None.
 
@@ -147,9 +166,10 @@ def getMaterialNameRenameError(materialNameList, oldMaterialName, newMaterialNam
 	case. Callers leave out the objects whose rename is the source of this one, which already
 	carry the new name and can't count as their own conflict."""
 	newName = newMaterialName.strip()
-	if newName == "":
+	issue = _materialNameTokenIssue(newName)
+	if issue == "empty":
 		return "Material name can't be empty."
-	if "__" in newName:
+	if issue == "sep":
 		return "\"__\" can't be part of a material name, it separates the mesh name from the material name."
 	targetKey = newName.lower()
 	oldKey = oldMaterialName.strip().lower()
@@ -174,9 +194,10 @@ def getMaterialNamePassError(materialNameList, renamePlanList):
 	for index, newName in renamePlanList:
 		oldName = materialNameList[index]
 		newName = newName.strip()
-		if newName == "":
+		issue = _materialNameTokenIssue(newName)
+		if issue == "empty":
 			return f"\"{oldName}\" would become an empty material name."
-		if "__" in newName:
+		if issue == "sep":
 			return f"\"{newName}\" can't contain \"__\", it separates the mesh name from the material name."
 		newNameKey = newName.lower()
 		if newNameKey in plannedKeyDict:
@@ -207,3 +228,37 @@ def planMaterialNameReplacement(materialNameList, findValue, replaceValue):
 	if error != None:
 		return [], error
 	return [(index, materialNameList[index], newName) for index, newName in renamePlanList], None
+
+
+# --- bone symmetry rules ---
+# Mirrors _SYM_RULES in blender_re_mesh_utils.py (kept bpy-free here so it can be tested
+# and shared without importing Blender). Note each rule checks startswith OR endswith
+# and builds the candidate with its maker, returning on the FIRST matching rule even
+# when that partner does not exist.
+_SYM_RULES = (
+	("L_",  lambda n: "R" + n[1:]),
+	("R_",  lambda n: "L" + n[1:]),
+	("_L",  lambda n: n[:-1] + "R"),
+	("_R",  lambda n: n[:-1] + "L"),
+)
+
+
+def symmetricBoneName(boneName):
+	"""Return the symmetric partner name from the first matching rule, or None if no rule matches.
+
+	Note None means "no symmetry rule matched", not "partner missing": callers that need
+	the fallback bone index must distinguish the two (see resolveSymmetricBoneIndex)."""
+	for prefix, maker in _SYM_RULES:
+		if boneName.startswith(prefix) or boneName.endswith(prefix):
+			return maker(boneName)
+	return None
+
+
+def resolveSymmetricBoneIndex(boneName, boneIndexDict, allBoneNames):
+	"""Return the bone index of the symmetric partner, or -1 if none exists."""
+	symName = symmetricBoneName(boneName)
+	if symName is None:
+		return boneIndexDict.get(boneName, -1)
+	if symName in allBoneNames:
+		return boneIndexDict.get(symName, -1)
+	return -1

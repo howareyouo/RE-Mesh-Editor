@@ -1,21 +1,21 @@
 #Author: NSA Cloud
 import bpy
 import os
-from .file_re_mdf import MDFFlags,MDFFlagsB,MDFFlags_bits,MDFFlagsB_bits
+from .file_re_mdf import MDFFlags_bits,MDFFlagsB_bits,flagPropertiesFromInts,flagIntsFromProperties
 from bpy.props import (StringProperty,
 					   BoolProperty,
 					   IntProperty,
-					   FloatProperty,
-					   FloatVectorProperty,
 					   EnumProperty,
 					   PointerProperty,
 					   CollectionProperty
 					   )
 
 from .re_mdf_presets import reloadPresets
+from .mdf_value import getPropValue
+from .node_factories import applyPropValueToNode
 from ..blender_utils import (isMDFCollection, isMeshCollection, isSFurCollection, getMeshCollectionNameFromMDFName,
                              getMDFMaterialName, setMDFMaterialObjectName, findMDFCollectionForMaterialObject,
-                             findMeshCollectionForMDF)
+                             findMeshCollectionForMDF, abspathIfRelative)
 from ..mesh.material_name import MaterialRenameRequest, applyMaterialRename
 from ..gen_functions import raiseWarning
 from ..naming import parseREMeshObjectMaterialName, stripBlenderUserSuffix
@@ -65,32 +65,14 @@ def filterSFurCollection(self, collection):
     return isSFurCollection(collection)
 
 
-flags = MDFFlags()#Bitflag struct
-flagsB = MDFFlagsB()#Bitflag struct
-
-
-_materialNameIndex = {}
-_materialNameIndexSize = -1
-
-
-def _getMaterialNameIndex():
-	#Returns {strippedName: [material names]}, rebuilt only when material count changes
-	global _materialNameIndex, _materialNameIndexSize
-	size = len(bpy.data.materials)
-	if size != _materialNameIndexSize:
-		_materialNameIndexSize = size
-		index = {}
-		for mat in bpy.data.materials:
-			index.setdefault(stripBlenderUserSuffix(mat.name), []).append(mat.name)
-		_materialNameIndex = index
-	return _materialNameIndex
-
-
 def linkBlenderMaterial(materialObj,materialName):
 
 	#Check if material name is used more than once, link it if it's only used once
-	nameList = _getMaterialNameIndex().get(materialName)
-	if nameList is None:
+	nameList = []
+	for m in bpy.data.materials:
+		if m is not None and stripBlenderUserSuffix(m.name) == materialName:
+			nameList.append(m.name)
+	if len(nameList) == 0:
 		return
 	if len(nameList) == 1:
 		#Fast path: exactly one material with this (stripped) name
@@ -115,7 +97,7 @@ def linkBlenderMaterial(materialObj,materialName):
 						break
 			if meshObj != None:
 				for material in meshObj.data.materials:
-					if stripBlenderUserSuffix(material.name) == materialName:
+					if material is not None and stripBlenderUserSuffix(material.name) == materialName:
 						materialObj.re_mdf_material.linkedMaterial = material
 						#print(f"Linked {materialObj.name} to {material} (Slow)")
 						break						
@@ -136,50 +118,12 @@ def update_materialNodes(self,context):
 		if obj.re_mdf_material.linkedMaterial != None:
 			node = obj.re_mdf_material.linkedMaterial.node_tree.nodes.get(self.prop_name,None)
 			if node != None:
-				#print(self.data_type)
-				#print(node.name)
-				if self.data_type == "FLOAT":
-					value = self.float_value
-					node.outputs["Value"].default_value = value
-				elif self.data_type == "VEC4":
-					value = list(self.float_vector_value)
-					node.inputs[0].default_value = value[0]
-					node.inputs[1].default_value = value[1]
-					node.inputs[2].default_value = value[2]
-					node.inputs[3].default_value = value[3]
-				elif self.data_type == "COLOR":
-					value = list(self.color_value)
-					node.inputs["Color"].default_value = value
-	
-				elif self.data_type == "BOOL":
-					if self.bool_value:
-						value = 1.0
-					else:
-						value = 0.0
-					node.outputs["Value"].default_value = value
-				else:
-					value = 0.0
-					node.outputs["Value"].default_value = value
-	
-		
-			
-			#print(f"Set Prop on {obj.name} - {matName} - {self.prop_name} - {self.data_type} - {str(value)}")
+				applyPropValueToNode(node, self.data_type, getPropValue(self))
 
 def update_modDirectoryRelPathToAbs(self,context):
-	try:
-		
-		if "//" in self.modDirectory:
-			#print("updated path")
-			self.modDirectory = os.path.realpath(bpy.path.abspath(self.modDirectory))
-	except:
-		pass
+	self.modDirectory = abspathIfRelative(self.modDirectory)
 def update_textureDirectoryRelPathToAbs(self,context):
-	try:
-		if "//" in self.textureDirectory:
-			#print("updated path")
-			self.textureDirectory = os.path.realpath(bpy.path.abspath(self.textureDirectory))
-	except:
-		pass
+	self.textureDirectory = abspathIfRelative(self.textureDirectory)
 def update_listFilter(self, context):
 	context.area.tag_redraw()
 	
@@ -202,42 +146,25 @@ def update_materialName(self, context):
 		raiseWarning(f"Material name was not changed: {result.error}")
 
 def update_FlagsFromInt(self, context):
-	if not self.internal_changingFlagValues: 
+	if not self.internal_changingFlagValues:
+		values = flagPropertiesFromInts(self.flagIntValue, self.flagIntValueB)
+		self.internal_changingFlagValues = True
 		try:
-			flags.asInt32 = self.flagIntValue
-			flagsB.asInt32 = self.flagIntValueB
-			self.internal_changingFlagValues = True
-			for field_name, field_type, _ in flags.flagValues._fields_:
-				#print(f"setting {field_name} to {abs(getattr(flags.flagValues, field_name))}")
-				setattr(self,field_name,abs(getattr(flags.flagValues, field_name)))
-			for field_name, field_type, _ in flagsB.flagValues._fields_:
-				#print(f"setting {field_name} to {abs(getattr(flagsB.flagValues, field_name))}")
-				setattr(self,field_name,abs(getattr(flagsB.flagValues, field_name)))
-			self.internal_changingFlagValues = False
-		except:
+			for name, value in values.items():
+				setattr(self, name, value)
+		finally:
 			self.internal_changingFlagValues = False
 def update_IntFromFlags(self, context):
-	if not self.internal_changingFlagValues:
-		try:
-			flags.asInt32 = 0
-			flagsB.asInt32 = 0
-			for field in flags.flagValues._fields_:
-				fieldName = field[0]
-				if fieldName in self:
-					#print(f"setting {fieldName} to {getattr(self,fieldName)}")
-					setattr(flags.flagValues,fieldName,getattr(self,fieldName))
-			for field in flagsB.flagValues._fields_:
-				fieldName = field[0]
-				if fieldName in self:
-					#print(f"setting {fieldName} to {getattr(self,fieldName)}")
-					setattr(flagsB.flagValues,fieldName,getattr(self,fieldName))
-						
-			self.internal_changingFlagValues = True
-			self.flagIntValue = flags.asInt32
-			self.flagIntValueB = flagsB.asInt32 
-			self.internal_changingFlagValues = False
-		except:
-			self.internal_changingFlagValues = False
+	if self.internal_changingFlagValues:
+		return
+	values = {name: getattr(self, name) for struct_cls in (MDFFlags_bits, MDFFlagsB_bits) for name, _ftype, _w in struct_cls._fields_}
+	flagA, flagB = flagIntsFromProperties(values)
+	self.internal_changingFlagValues = True
+	try:
+		self.flagIntValue = flagA
+		self.flagIntValueB = flagB
+	finally:
+		self.internal_changingFlagValues = False
 class MDFToolPanelPropertyGroup(bpy.types.PropertyGroup):
 	
 	def getMaterialPresets(self,context):

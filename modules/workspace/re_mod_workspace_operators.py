@@ -11,7 +11,7 @@ from ..gen_functions import slugify,openFolder,raiseWarning,PRESET_DIR
 from ..naming import formatREMeshObjectName
 popup_regions = set()
 
-from ..mesh.blender_re_mesh import joinObjects,getCollection
+from ..mesh.blender_re_mesh_utils import joinObjects
 from ..mdf.blender_re_mdf import reindexMaterials
 from ..mdf.re_mdf_presets import readPresetJSON
 from ..mdf.blender_re_mdf_texture_files import texturePathSync
@@ -20,7 +20,7 @@ from .texturepacker.texture_bake import bakeMaterialMaps
 from .texturepacker.texture_pack import packTextures
 from .texturepacker.re_texture_analysis import analyzeMaterial,analyzePreset
 from .texturepacker.image_utils import generatePlaceholderMaps
-from ..blender_utils import showMessageBox, findMDFCollectionForMesh, getAddonPreferences
+from ..blender_utils import showMessageBox, findMDFCollectionForMesh, getAddonPreferences, getCollection
 
 FILE_FORMAT = "TARGA"#Only viable option for all softwares, png is annoying to open in photoshop, tiff conversion doesn't work on linux, only problem is tga files are big
 FILE_EXT = ".tga"
@@ -411,13 +411,16 @@ def iterModFiles(watchDir, extensionBlackList):
 			for entry in scan:
 				if entry.is_dir(follow_symlinks=False):
 					yield from _scan(entry.path)
-				elif entry.is_file(follow_symlinks=False):
-					if not any(ext in entry.name.lower() for ext in extensionBlackList):
-						try:
-							mtime = entry.stat(follow_symlinks=False).st_mtime
-						except OSError:
-							mtime = None
-						yield entry.path, os.path.relpath(entry.path, start=watchDir), mtime
+					continue
+				if not entry.is_file(follow_symlinks=False):
+					continue
+				if any(ext in entry.name.lower() for ext in extensionBlackList):
+					continue
+				try:
+					mtime = entry.stat(follow_symlinks=False).st_mtime
+				except OSError:
+					mtime = None
+				yield entry.path, os.path.relpath(entry.path, start=watchDir), mtime
 	yield from _scan(watchDir)
 
 def safeCopyFile(filePath, outPath):
@@ -471,6 +474,24 @@ def _pakNeedsCopy(filePath, outPath):
 def _markPakCopied(filePath, outPath):
 	srcStat = os.stat(filePath)
 	_pakSyncCache[outPath] = (srcStat.st_mtime, srcStat.st_size)
+
+def _toggleConsoleIgnoreErrors():
+	try:
+		bpy.ops.wm.console_toggle()
+	except:
+		pass
+
+def _moveObjectsToRemovedCollection(sourceCollection, destName, meshOnly):
+	removedCollection = getCollection(destName)
+	collectionObjNameList = []
+	for obj in sourceCollection.all_objects:
+		if not meshOnly or obj.type == "MESH":
+			collectionObjNameList.append(obj.name)
+	for objName in collectionObjNameList:
+		obj = bpy.data.objects[objName]
+		for collection in obj.users_collection:
+			collection.objects.unlink(obj)
+		removedCollection.objects.link(obj)
 
 class WM_OT_ConvertToREEngine(Operator):
 	bl_label = "Convert Model to RE Engine"
@@ -653,141 +674,114 @@ class WM_OT_ConvertToREEngine(Operator):
 		#col.prop(self,"debugBakeOnly")
 			
 	def execute(self, context):
-		if bpy.context.scene.get("modWorkspace_setup"):
-			materialInfoDict = dict()
-			for item in self.materialList_items:
-				materialInfoDict[item.oldMaterialName] = {
-					"materialName":slugify(item.newMaterialName),
-					"textureSetName":slugify(item.textureSetName),
-					"materialPreset":item.materialPreset,
-					"imageXRes":item.imageXRes,
-					"imageYRes":item.imageYRes,
-					"bakeAO":item.bakeAO,
-					"uv2AOBake":item.uv2AOBake,
-					
-					
-					}
-				if self.skipAOBake:
-					materialInfoDict[item.oldMaterialName]["bakeAO"] = False
-			gameName = bpy.context.scene["modWorkspace_gameName"]
-			bpy.context.scene.re_mdf_toolpanel.activeGame = gameName
-			presetDir = PRESET_DIR
-			
-			
-			bakeTextureDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"textures_bake")
-			if self.saveBakedTextures or self.debugBakeOnly:
-				os.makedirs(bakeTextureDir,exist_ok = True)
-			finalTextureDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"textures_final")
-			objNameList = [obj.name for obj in bpy.context.selected_objects if obj.type == "MESH"]
-			try: 
-				bpy.ops.wm.console_toggle()
-			except:
-				 pass
-			
-			if self.meshCollectionName in bpy.data.collections:
-				meshCollection = getCollection(self.meshCollectionName)
-			else:
-				parentCollection = getCollection(self.meshCollectionName.split(".mesh")[0])
-				meshCollection = getCollection(self.meshCollectionName,parentCollection)
-				print("Created new mesh collection.")
-			
-			if self.meshCollectionName in bpy.data.collections:
-				mdfCollection = getCollection(self.mdfCollectionName)
-			else:
-				parentCollection = getCollection(self.mdfCollectionName.split(".mdf2")[0])
-				mdfCollection = getCollection(self.mdfCollectionName,parentCollection)
-				bpy.context.scene.re_mdf_toolpanel.mdfCollection = mdfCollection
-				print("Created new mdf collection.")
-			
-			if self.moveCollectionObjects:
-				#Remove objects from existing collections
-				removedMeshesCollection = getCollection("Removed Meshes")
-				collectionObjNameList = []
-				for obj in meshCollection.all_objects:
-					if obj.type == "MESH":
-						collectionObjNameList.append(obj.name)
-				
-				for objName in collectionObjNameList:
-					obj = bpy.data.objects[objName]
-					for collection in obj.users_collection:
-						   collection.objects.unlink(obj)
-					removedMeshesCollection.objects.link(obj)
-				#Remove existing materials from collection
-				removedMaterialsCollection = getCollection("Removed MDF Materials")
-				collectionObjNameList = []
-				for obj in mdfCollection.all_objects:
-					collectionObjNameList.append(obj.name)
-				
-				for objName in collectionObjNameList:
-					obj = bpy.data.objects[objName]
-					for collection in obj.users_collection:
-						   collection.objects.unlink(obj)
-					removedMaterialsCollection.objects.link(obj)
-			
-			#Save current scene render/cycles settings to restore when finished
-			savedRenderSettingsDict = saveRenderSettings()
+		if not bpy.context.scene.get("modWorkspace_setup"):
+			return {'FINISHED'}
+		materialInfoDict = dict()
+		for item in self.materialList_items:
+			materialInfoDict[item.oldMaterialName] = {
+				"materialName":slugify(item.newMaterialName),
+				"textureSetName":slugify(item.textureSetName),
+				"materialPreset":item.materialPreset,
+				"imageXRes":item.imageXRes,
+				"imageYRes":item.imageYRes,
+				"bakeAO":item.bakeAO,
+				"uv2AOBake":item.uv2AOBake,
+				}
+			if self.skipAOBake:
+				materialInfoDict[item.oldMaterialName]["bakeAO"] = False
+		gameName = bpy.context.scene["modWorkspace_gameName"]
+		bpy.context.scene.re_mdf_toolpanel.activeGame = gameName
+		presetDir = PRESET_DIR
 
-			setCollectionVisibility(meshCollection.name,hide = False)
-			setCollectionVisibility(meshCollection.name.split(".mesh")[0],hide = False)#Unhide parent collection if hidden
+		bakeTextureDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"textures_bake")
+		if self.saveBakedTextures or self.debugBakeOnly:
+			os.makedirs(bakeTextureDir,exist_ok = True)
+		finalTextureDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"textures_final")
+		objNameList = [obj.name for obj in bpy.context.selected_objects if obj.type == "MESH"]
+		_toggleConsoleIgnoreErrors()
 
-			print(f"Mesh Collection: {meshCollection.name}")
-			print(f"MDF Collection: {mdfCollection.name}")
+		if self.meshCollectionName in bpy.data.collections:
+			meshCollection = getCollection(self.meshCollectionName)
+		else:
+			parentCollection = getCollection(self.meshCollectionName.split(".mesh")[0])
+			meshCollection = getCollection(self.meshCollectionName,parentCollection)
+			print("Created new mesh collection.")
+
+		if self.mdfCollectionName in bpy.data.collections:
+			mdfCollection = getCollection(self.mdfCollectionName)
+		else:
+			parentCollection = getCollection(self.mdfCollectionName.split(".mdf2")[0])
+			mdfCollection = getCollection(self.mdfCollectionName,parentCollection)
+			bpy.context.scene.re_mdf_toolpanel.mdfCollection = mdfCollection
+			print("Created new mdf collection.")
+
+		if self.moveCollectionObjects:
+			_moveObjectsToRemovedCollection(meshCollection, "Removed Meshes", True)
+			_moveObjectsToRemovedCollection(mdfCollection, "Removed MDF Materials", False)
+
+		#Save current scene render/cycles settings to restore when finished
+		savedRenderSettingsDict = saveRenderSettings()
+
+		setCollectionVisibility(meshCollection.name,hide = False)
+		setCollectionVisibility(meshCollection.name.split(".mesh")[0],hide = False)#Unhide parent collection if hidden
+
+		print(f"Mesh Collection: {meshCollection.name}")
+		print(f"MDF Collection: {mdfCollection.name}")
+
+		print("Starting REE Bake Process")
+		cloneObjList = []
+		dg = bpy.context.evaluated_depsgraph_get()
+		bakeObjCollection = getCollection("REE Bake Objects")
+		for objName in objNameList:
+			obj = bpy.data.objects[objName]
+			cloneObj = bpy.data.objects.new(f"CLN_{obj.name}",bpy.data.meshes.new_from_object(obj.evaluated_get(dg)))
+			bakeObjCollection.objects.link(cloneObj)
+			print(f"Created temporary clone of {obj.name}")
+			cloneObjList.append(cloneObj)
+
+		bpy.ops.object.select_all(action='DESELECT')
+
+		#Join all objects, then separate them by materials
+		#Having each material as a separate mesh reduces the bake time by a lot
+		bpy.context.view_layer.objects.active = cloneObjList[0]
+		joinedObj = joinObjects(cloneObjList)
+		joinedObj.name = "REE_BAKE_OBJECT"
+		for collection in joinedObj.users_collection:
+			collection.objects.unlink(joinedObj)
+
+		bakeObjCollection.objects.link(joinedObj)
+		bpy.context.view_layer.objects.active = joinedObj
+		oldObjNameSet = set([obj.name for obj in bpy.data.objects])
+		bpy.ops.object.mode_set(mode='EDIT')
+		bpy.ops.mesh.separate(type='MATERIAL')
+		bpy.ops.object.mode_set(mode='OBJECT')
+		newObjNameSet = set([obj.name for obj in bpy.data.objects])
+
+		newObjNameList = list({joinedObj.name}.union(newObjNameSet.difference(oldObjNameSet)))
+
+		#Create a flat plane for baking normal maps, this is so that the normal map can be transferred even if it uses a non standard format
+		#Also avoids the issue of the object's low poly vertex normals affecting the bake
+		normalBakeData = bpy.data.meshes.new("REE_NORMAL_BAKE_OBJECT")
+		normalBakeData.from_pydata(
+			[(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0)],
+			[],
+			[(0, 1, 2, 3)],
+			)
+
+		normalBakeObj = bpy.data.objects.new("REE_NORMAL_BAKE_OBJECT",normalBakeData)
+		bakeObjCollection.objects.link(normalBakeObj)
+		#
 			
-			print("Starting REE Bake Process")
-			cloneObjList = []
-			dg = bpy.context.evaluated_depsgraph_get()
-			bakeObjCollection = getCollection("REE Bake Objects")
-			for objName in objNameList:
-				obj = bpy.data.objects[objName]
-				cloneObj = bpy.data.objects.new(f"CLN_{obj.name}",bpy.data.meshes.new_from_object(obj.evaluated_get(dg)))
-				bakeObjCollection.objects.link(cloneObj)
-				print(f"Created temporary clone of {obj.name}")
-				cloneObjList.append(cloneObj)
-
-			bpy.ops.object.select_all(action='DESELECT')
-
-
-			#Join all objects, then separate them by materials
-			#Having each material as a separate mesh reduces the bake time by a lot
-			bpy.context.view_layer.objects.active = cloneObjList[0]
-			joinedObj = joinObjects(cloneObjList)
-			joinedObj.name = "REE_BAKE_OBJECT"
-			for collection in joinedObj.users_collection:
-				   collection.objects.unlink(joinedObj)
-			
-			bakeObjCollection.objects.link(joinedObj)
-			bpy.context.view_layer.objects.active = joinedObj
-			oldObjNameSet = set([obj.name for obj in bpy.data.objects])
-			bpy.ops.object.mode_set(mode='EDIT')
-			bpy.ops.mesh.separate(type='MATERIAL')
-			bpy.ops.object.mode_set(mode='OBJECT')
-			newObjNameSet = set([obj.name for obj in bpy.data.objects])
-
-			newObjNameList = list({joinedObj.name}.union(newObjNameSet.difference(oldObjNameSet)))
-
-			#Create a flat plane for baking normal maps, this is so that the normal map can be transferred even if it uses a non standard format
-			#Also avoids the issue of the object's low poly vertex normals affecting the bake
-			normalBakeData = bpy.data.meshes.new("REE_NORMAL_BAKE_OBJECT")
-			normalBakeData.from_pydata(
-				[(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0)],
-				[],
-				[(0, 1, 2, 3)],	
-				)
-			
-				
-			normalBakeObj = bpy.data.objects.new("REE_NORMAL_BAKE_OBJECT",normalBakeData)
-			bakeObjCollection.objects.link(normalBakeObj)
-			#
-			
-			print("Switching to Cycles.")
+		print("Switching to Cycles.")
+		savedRenderHideSettingsDict = {obj.name:obj.hide_render for obj in bpy.context.scene.objects if obj.type == "MESH"}
+		try:
 			bpy.context.scene.render.engine = "CYCLES"
 			newMatNameList = []
 			uvList = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]#normal bake uvs
-			
+
 			oldImageNameSet = set([image.name for image in bpy.data.images])#Save names of images to determine what new images were baked
-			
+
 			print("Created bake objects.")
-			savedRenderHideSettingsDict = {obj.name:obj.hide_render for obj in bpy.context.scene.objects if obj.type == "MESH"}
 			for obj in bpy.context.scene.objects:
 				if obj.type == "MESH":
 					obj.hide_render = True
@@ -795,25 +789,22 @@ class WM_OT_ConvertToREEngine(Operator):
 				bakeObj = bpy.data.objects[bakeObjName]
 				bakeObj.hide_render = False
 				#Selection/active state is maintained inside bakeMaterialMaps, so no bpy.ops.object.select_all per object
-				
+
 				#Clear existing uvs from normal bake
 				while len(normalBakeObj.data.uv_layers):
 					normalBakeObj.data.uv_layers.remove(normalBakeObj.data.uv_layers[0])
-				
+
 				#Copy uv map names from bake object to normal bake obj
 				for i in range(0,len(bakeObj.data.uv_layers)):
-					
 					layer = normalBakeObj.data.uv_layers.new(name=bakeObj.data.uv_layers[i].name)
 					for loop in normalBakeObj.data.loops:
-						   layer.data[loop.index].uv = uvList[loop.vertex_index]
-				
-				
+						layer.data[loop.index].uv = uvList[loop.vertex_index]
+
 				if len(normalBakeObj.data.uv_layers) != 0:
 					normalBakeObj.data.uv_layers.active = normalBakeObj.data.uv_layers[0]
-				
+
 				for slot in bakeObj.material_slots:
-					if slot is not None:
-						
+					if slot is not None and slot.material is not None:
 						newMat = slot.material.copy()
 						matInfo = materialInfoDict[slot.material.name]
 						newMat.name = "REE_BAKE_" + matInfo["materialName"]
@@ -835,7 +826,7 @@ class WM_OT_ConvertToREEngine(Operator):
 							generatePlaceholderMaps(matInfo["textureSetName"],matInfo["imageXRes"],matInfo["imageYRes"],self.useExistingBakes,bakeTextureDir,FILE_EXT)
 						if not self.debugBakeOnly:
 							packTextures(textureSetName,list(textureMapDict.values()),matInfo["imageXRes"],matInfo["imageYRes"],finalTextureDir,FILE_FORMAT,FILE_EXT)
-						
+
 							materialObj = readPresetJSON(presetPath,mdfCollection)
 							if materialObj:
 								materialObj.re_mdf_material.materialName = matInfo["materialName"]
@@ -849,70 +840,70 @@ class WM_OT_ConvertToREEngine(Operator):
 							else:
 								raiseWarning(f"Failed to create MDF material from {presetPath}")
 				bakeObj.hide_render = True
-						
-			#Unhide all
+		finally:
 			for objName in savedRenderHideSettingsDict:
 				if objName in bpy.context.scene.objects:
 					bpy.context.scene.objects[objName].hide_render = savedRenderHideSettingsDict[objName]
-			if self.debugBakeOnly:
-				return {'FINISHED'}
-			#Clean up render objects and materials
-			for bakeObjName in newObjNameList:
-				bpy.data.objects.remove(bpy.data.objects[bakeObjName],do_unlink = True)
-			bpy.data.objects.remove(normalBakeObj,do_unlink = True)
-			bpy.data.collections.remove(bakeObjCollection)
-			
-			for matName in newMatNameList:
-				bpy.data.materials.remove(bpy.data.materials[matName])
-
-			newImageNameSet = set([image.name for image in bpy.data.images])#Save names of images to determine what new images were baked
-			
-			for imageName in newImageNameSet.difference(oldImageNameSet):
-				#print("Removing Image: " + imageName)
-				bpy.data.images.remove(bpy.data.images[imageName])
-
 			restoreRenderSettings(savedRenderSettingsDict)
+
+		if self.debugBakeOnly:
+			return {'FINISHED'}
+		#Clean up render objects and materials
+		for bakeObjName in newObjNameList:
+			bpy.data.objects.remove(bpy.data.objects[bakeObjName],do_unlink = True)
+		bpy.data.objects.remove(normalBakeObj,do_unlink = True)
+		bpy.data.collections.remove(bakeObjCollection)
+
+		for matName in newMatNameList:
+			bpy.data.materials.remove(bpy.data.materials[matName])
+
+		newImageNameSet = set([image.name for image in bpy.data.images])#Save names of images to determine what new images were baked
+
+		for imageName in newImageNameSet.difference(oldImageNameSet):
+			#print("Removing Image: " + imageName)
+			bpy.data.images.remove(bpy.data.images[imageName])
+
+		oldObjNameSet = set([obj.name for obj in bpy.data.objects])
+		newObjNameList = []
 			
-			oldObjNameSet = set([obj.name for obj in bpy.data.objects])
-			newObjNameList = []
-			
-			for objName in objNameList:#Move all meshes into the mesh collection
-				obj = bpy.data.objects[objName]
-				
-				newObjNameList.append(objName)
-				for collection in obj.users_collection:
-					   collection.objects.unlink(obj)
-				meshCollection.objects.link(obj)
-				#Only split by material when there's more than one - skips 3 full-scene ops per single-material object
-				if len(obj.data.materials) > 1:
-					bpy.context.view_layer.objects.active = obj
-					#Split each object by material
-					bpy.ops.object.mode_set(mode='EDIT')
-					bpy.ops.mesh.separate(type='MATERIAL')
-					bpy.ops.object.mode_set(mode='OBJECT')
-			newObjNameSet = set([obj.name for obj in bpy.data.objects])
-			#print("new objects: " + str(newObjNameSet.difference(oldObjNameSet)))
-			newObjNameList.extend(list(newObjNameSet.difference(oldObjNameSet)))#Get names of new objects created by material splitting if there are any
-			newObjNameList.sort()
-			materialSubMeshIndexDict = dict()
-			#Rename objects to RE format
-			for objName in newObjNameList:
-				obj = bpy.data.objects[objName]
-				if obj.data.materials[0].name not in materialSubMeshIndexDict:
-					materialSubMeshIndexDict[obj.data.materials[0].name] = 0
-				obj.name = formatREMeshObjectName(0, materialSubMeshIndexDict[obj.data.materials[0].name], materialInfoDict[obj.data.materials[0].name]["materialName"])
-				materialSubMeshIndexDict[obj.data.materials[0].name] += 1
-			reindexMaterials(mdfCollection, stripSuffix = False)
-			
-			bpy.ops.re_tex.convert_tex_directory(skipPrompt = True)
-			bpy.ops.re_tex.copy_converted_tex()
-			bpy.ops.re_mdf.apply_mdf()
-			showMessageBox("Model converted to RE Engine format." + ("\nExisting objects in collection were moved into the \"Removed Meshes\" collection." if self.moveCollectionObjects else ""),title = "RE Model Conversion")
-			self.report({"INFO"},"Converted selected models to RE Engine format.")
-			try: 
-				bpy.ops.wm.console_toggle()
-			except:
-				 pass
+		for objName in objNameList:#Move all meshes into the mesh collection
+			obj = bpy.data.objects[objName]
+
+			newObjNameList.append(objName)
+			for collection in obj.users_collection:
+				collection.objects.unlink(obj)
+			meshCollection.objects.link(obj)
+			#Only split by material when there's more than one - skips 3 full-scene ops per single-material object
+			if len(obj.data.materials) > 1:
+				bpy.context.view_layer.objects.active = obj
+				#Split each object by material
+				bpy.ops.object.mode_set(mode='EDIT')
+				bpy.ops.mesh.separate(type='MATERIAL')
+				bpy.ops.object.mode_set(mode='OBJECT')
+		newObjNameSet = set([obj.name for obj in bpy.data.objects])
+		#print("new objects: " + str(newObjNameSet.difference(oldObjNameSet)))
+		newObjNameList.extend(list(newObjNameSet.difference(oldObjNameSet)))#Get names of new objects created by material splitting if there are any
+		newObjNameList.sort()
+		materialSubMeshIndexDict = dict()
+		#Rename objects to RE format
+		for objName in newObjNameList:
+			obj = bpy.data.objects[objName]
+			if len(obj.data.materials) == 0 or obj.data.materials[0] is None:
+				continue
+			if obj.data.materials[0].name not in materialSubMeshIndexDict:
+				materialSubMeshIndexDict[obj.data.materials[0].name] = 0
+			obj.name = formatREMeshObjectName(0, materialSubMeshIndexDict[obj.data.materials[0].name], materialInfoDict[obj.data.materials[0].name]["materialName"])
+			materialSubMeshIndexDict[obj.data.materials[0].name] += 1
+		reindexMaterials(mdfCollection, stripSuffix = False)
+
+		bpy.ops.re_tex.convert_tex_directory(skipPrompt = True)
+		bpy.ops.re_tex.copy_converted_tex()
+		bpy.context.scene.re_mdf_toolpanel.meshCollection = meshCollection
+		bpy.context.scene.re_mdf_toolpanel.mdfCollection = mdfCollection
+		bpy.ops.re_mdf.apply_mdf()
+		showMessageBox("Model converted to RE Engine format." + ("\nExisting objects in collection were moved into the \"Removed Meshes\" collection." if self.moveCollectionObjects else ""),title = "RE Model Conversion")
+		self.report({"INFO"},"Converted selected models to RE Engine format.")
+		_toggleConsoleIgnoreErrors()
 		return {'FINISHED'}
 
 class WM_OT_TexturePacker(Operator):
@@ -951,7 +942,7 @@ class WM_OT_ToggleModFileTracking(bpy.types.Operator):
 			return {'CANCELLED'}
 		else:
 			exePath = getSceneEXEPath()
-			if bpy.context.scene.get("modWorkspace_directory") and os.path.isfile(exePath):
+			if bpy.context.scene.get("modWorkspace_directory") and exePath and os.path.isfile(exePath):
 				print("Mod File Tracker: Started.")
 				self.filePathDict = dict()
 				self.pakPathDict = dict()
@@ -962,21 +953,21 @@ class WM_OT_ToggleModFileTracking(bpy.types.Operator):
 				print(f"Watching: {self.watchDir}")
 				self.outDir = os.path.split(exePath)[0]
 				print(f"Copying Changes To: {self.outDir}")
+			else:
+				self.report({"ERROR"},"Mod workspace not set or asset library is not set up.")
+				return {'CANCELLED'}
 			#Get polling rate from preferences
 			pollingRate = 5#5 seconds
 			preferences = getAddonPreferences()
 			if preferences is not None:
 				pollingRate = preferences.modFileTrackingPollingRate
-				if os.path.isdir(self.watchDir) and os.path.isdir(self.outDir):
-					self._timer = wm.event_timer_add(pollingRate, window=context.window)
-					wm.modal_handler_add(self)
-					wm.enableModFileTracking = True
-				else:
-					self.report({"ERROR"},"Invalid directory.")
-					return {'CANCELLED'} 
+			if os.path.isdir(self.watchDir) and os.path.isdir(self.outDir):
+				self._timer = wm.event_timer_add(pollingRate, window=context.window)
+				wm.modal_handler_add(self)
+				wm.enableModFileTracking = True
 			else:
-				self.report({"ERROR"},"Mod workspace not set or asset library is not set up.")
-				return {'CANCELLED'} 
+				self.report({"ERROR"},"Invalid directory.")
+				return {'CANCELLED'}
 			return {'RUNNING_MODAL'}
 		
 	def modal(self, context, event):
@@ -1040,6 +1031,18 @@ class WM_OT_ToggleModFileTracking(bpy.types.Operator):
 		wm = context.window_manager
 		wm.event_timer_remove(self._timer)
 
+def _resolveModCopyPaths(operator):
+	gameName = bpy.context.scene["modWorkspace_gameName"]
+	exePath = getSceneEXEPath()
+	if exePath == None:
+		operator.report({"ERROR"},f"Install the asset library for {gameName} and set the game extract paths first.")
+		return None
+	inDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"modOutput",bpy.context.scene["modWorkspace_internalName"])
+	outDir = os.path.split(exePath)[0]
+	allowTexCopy = bpy.context.scene["modWorkspace_allowTexCopy"]
+	extensionBlackList = FILE_BLACKLIST if allowTexCopy else FILE_BLACKLIST_NO_TEX
+	return inDir, outDir, allowTexCopy, extensionBlackList
+
 class WM_OT_CopyModFilesToGameDir(Operator):
 	bl_label = "Copy Mod Files to Game"
 	bl_idname = "re_mod_workspace.copy_mod_files_to_game_dir"
@@ -1054,50 +1057,42 @@ class WM_OT_CopyModFilesToGameDir(Operator):
 		fileCount = 0
 		pakCopyFailed = False
 		if bpy.context.scene.get("modWorkspace_setup"):
-			gameName = bpy.context.scene["modWorkspace_gameName"]
-			exePath = getSceneEXEPath()
-			if exePath == None:
-				self.report({"ERROR"},f"Install the asset library for {gameName} and set the game extract paths first.")
+			paths = _resolveModCopyPaths(self)
+			if paths is None:
 				return {'CANCELLED'}
-			else:
-				exePath = bpy.context.scene["modWorkspace_exePath"]
-				inDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"modOutput",bpy.context.scene["modWorkspace_internalName"])
-				print(f"Copying From: {inDir}")
-				outDir = os.path.split(exePath)[0]
-				print(f"Copying To: {outDir}")
-				allowTexCopy = bpy.context.scene["modWorkspace_allowTexCopy"]
-				extensionBlackList = FILE_BLACKLIST if allowTexCopy else FILE_BLACKLIST_NO_TEX
-				for filePath, relPath, _mtime in iterModFiles(inDir, extensionBlackList):
+			inDir, outDir, allowTexCopy, extensionBlackList = paths
+			print(f"Copying From: {inDir}")
+			print(f"Copying To: {outDir}")
+			for filePath, relPath, _mtime in iterModFiles(inDir, extensionBlackList):
+				fileCount += 1
+				print(f"Copying: {relPath}")
+				try:
+					safeCopyFile(filePath, os.path.join(outDir,relPath))
+					copyCount += 1
+				except Exception as e:
+					print(f"Failed to copy {filePath} - {e}")
+
+			if not allowTexCopy:
+				pakDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"modOutput")
+				pakOutDir = os.path.join(outDir,"pak_mods")
+				#If it's a game that uses direct storage, paks have to be used
+				#Check for paks in the mod output directory and copy them into the pak_mods directory in the game folder. This only works for direct storage games so paks won't be copied on older games
+				for filePath, outPath, pakName in iterPakFiles(pakDir, pakOutDir):
+					if _pakNeedsCopy(filePath, outPath):
 						fileCount += 1
-						print(f"Copying: {relPath}")
+
 						try:
-							safeCopyFile(filePath, os.path.join(outDir,relPath))
+							print(f"Copying: {pakName} to {pakOutDir}")
+							safeCopyFile(filePath,outPath)
+							_markPakCopied(filePath, outPath)
 							copyCount += 1
+						except PermissionError as e:
+							pakCopyFailed = True
+							print(f"Permission Error - Failed to copy {filePath}\nMake sure the game isn't running when copying pak files.")
 						except Exception as e:
-								print(f"Failed to copy {filePath} - {e}")
-								
-				if not allowTexCopy:
-					pakDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"modOutput")
-					pakOutDir = os.path.join(os.path.split(exePath)[0],"pak_mods")
-					#If it's a game that uses direct storage, paks have to be used
-					#Check for paks in the mod output directory and copy them into the pak_mods directory in the game folder. This only works for direct storage games so paks won't be copied on older games
-					for filePath, outPath, pakName in iterPakFiles(pakDir, pakOutDir):
-						if _pakNeedsCopy(filePath, outPath):
-							fileCount += 1
-							
-							try:
-								print(f"Copying: {pakName} to {pakOutDir}")
-								safeCopyFile(filePath,outPath)
-								_markPakCopied(filePath, outPath)
-								copyCount += 1
-							except PermissionError as e:
-								pakCopyFailed = True
-								print(f"Permission Error - Failed to copy {filePath}\nMake sure the game isn't running when copying pak files.")
-							except Exception as e:
-								print(f"Failed to copy {filePath} - {e}")
-						else:
-							print(f"{pakName} is unchanged, skipping copy.")
-									
+							print(f"Failed to copy {filePath} - {e}")
+					else:
+						print(f"{pakName} is unchanged, skipping copy.")
 			self.report({"INFO"},f"Copied {copyCount} / {fileCount} files." + (" Pak file was not copied, make sure the game isn't running." if pakCopyFailed else ""))
 		return {'FINISHED'}
 	
@@ -1115,35 +1110,28 @@ class WM_OT_UninstallModFilesFromGameDir(Operator):
 		fileCount = 0
 		pakDeleteFailed = False
 		if bpy.context.scene.get("modWorkspace_setup"):
-			gameName = bpy.context.scene["modWorkspace_gameName"]
-			exePath = getSceneEXEPath()
-			if exePath == None:
-				self.report({"ERROR"},f"Install the asset library for {gameName} and set the game extract paths first.")
+			paths = _resolveModCopyPaths(self)
+			if paths is None:
 				return {'CANCELLED'}
-			else:
-				exePath = bpy.context.scene["modWorkspace_exePath"]
-			inDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"modOutput",bpy.context.scene["modWorkspace_internalName"])
+			inDir, outDir, allowTexCopy, extensionBlackList = paths
 			print(f"Checking: {inDir}")
-			outDir = os.path.split(exePath)[0]
 			bpy.context.window_manager.enableModFileTracking = False
 			print(f"Removing From: {outDir}")
-			allowTexCopy = bpy.context.scene["modWorkspace_allowTexCopy"]
-			extensionBlackList = FILE_BLACKLIST if allowTexCopy else FILE_BLACKLIST_NO_TEX
 			
 			for filePath, relPath, _mtime in iterModFiles(inDir, extensionBlackList):
-					outPath = os.path.join(outDir,relPath)
-					try:
-						#print(outPath)
-						if os.path.isfile(outPath):
-							fileCount += 1
-							os.remove(outPath)
-							print(f"Deleted: {relPath}")
-							deleteCount += 1
-					except Exception as e:
-							print(f"Failed to delete {outPath} - {e}")
+				outPath = os.path.join(outDir,relPath)
+				try:
+					#print(outPath)
+					if os.path.isfile(outPath):
+						fileCount += 1
+						os.remove(outPath)
+						print(f"Deleted: {relPath}")
+						deleteCount += 1
+				except Exception as e:
+					print(f"Failed to delete {outPath} - {e}")
 			if not allowTexCopy:
 				pakDir = os.path.join(bpy.context.scene["modWorkspace_directory"],"modOutput")
-				pakOutDir = os.path.join(os.path.split(exePath)[0],"pak_mods")
+				pakOutDir = os.path.join(outDir,"pak_mods")
 				#If it's a game that uses direct storage, paks have to be used
 				#Check for paks in the mod output directory and copy them into the pak_mods directory in the game folder. This only works for direct storage games so paks won't be copied on older games
 				for filePath, outPath, _pakName in iterPakFiles(pakDir, pakOutDir):
@@ -1158,7 +1146,7 @@ class WM_OT_UninstallModFilesFromGameDir(Operator):
 					except Exception as e:
 						pakDeleteFailed = True
 						print(f"Failed to delete {outPath} - {e}")
-				_pakSyncCache.pop(outPath, None)
+					_pakSyncCache.pop(outPath, None)
 			self.report({"INFO"},f"Deleted {deleteCount} / {fileCount} files."  + (" Pak file was not deleted, make sure the game isn't running." if pakDeleteFailed else ""))
 		return {'FINISHED'}
 

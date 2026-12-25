@@ -12,29 +12,32 @@ def linkArmatures(mainArmatureObj,linkArmaturesList):
 	for armatureObj in linkArmaturesList:
 		linkCount = 0
 		for bone in armatureObj.pose.bones:
-			if bone.name in mainArmatureObj.data.bones:
-				if "BoneLinkage" in bone.constraints:
-					constraint = bone.constraints["BoneLinkage"]
-				else:
-					constraint = bone.constraints.new("COPY_TRANSFORMS")
-					constraint.name = "BoneLinkage"
-				constraint.target = mainArmatureObj
-				constraint.subtarget = bone.name
-				linkCount += 1
+			if bone.name not in mainArmatureObj.data.bones:
+				continue
+			if "BoneLinkage" in bone.constraints:
+				constraint = bone.constraints["BoneLinkage"]
+			else:
+				constraint = bone.constraints.new("COPY_TRANSFORMS")
+				constraint.name = "BoneLinkage"
+			constraint.target = mainArmatureObj
+			constraint.subtarget = bone.name
+			linkCount += 1
 		if linkCount != 0:
 			armatureLinkCount += 1
-	print(f"Linked {linkCount} bones on {armatureObj.name} to {mainArmatureObj.name}.")
+		print(f"Linked {linkCount} bones on {armatureObj.name} to {mainArmatureObj.name}.")
 	return armatureLinkCount
+
+def _setAllArmatureItemsEnabled(self, flagAttr, enabled):
+	if getattr(self, flagAttr) == True:
+		for item in self.armatureList_items:
+			item.enabled = enabled
+		setattr(self, flagAttr, False)
+
 def update_checkAllArmatures(self, context):
-	if self.checkAllArmatures == True:
-		for item in self.armatureList_items:
-			item.enabled = True
-		self.checkAllArmatures = False
+	_setAllArmatureItemsEnabled(self, "checkAllArmatures", True)
+
 def update_uncheckAllArmatures(self, context):
-	if self.uncheckAllArmatures == True:
-		for item in self.armatureList_items:
-			item.enabled = False
-		self.uncheckAllArmatures = False
+	_setAllArmatureItemsEnabled(self, "uncheckAllArmatures", False)
 
 class WM_OT_LinkArmatureBones(Operator):
 	bl_label = "Link Armature Bones"

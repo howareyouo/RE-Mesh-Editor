@@ -5,20 +5,16 @@ import os
 import numpy as np
 from bpy.types import Operator
 
-from bpy.props import (StringProperty,
-                       BoolProperty,
-                       IntProperty,
-                       EnumProperty,
-                       )
-from .blender_re_mesh import solveRepeatedUVs
-from .re_mesh_propertyGroups import ExporterNodePropertyGroup, MESH_UL_REExporterList
+from bpy.props import EnumProperty
+from .blender_re_mesh_export import solveRepeatedUVs
+from .re_mesh_propertyGroups import ExporterNodePropertyGroup
 from ..gen_functions import splitNativesPath
 from ..naming import (parseREMeshGroupID, getREMeshMaterialName, normalizeREMaterialName, formatREMeshObjectName,
                       getMaterialNamePassError)
 from ..blender_utils import (showErrorMessageBox, findMDFCollectionForMesh, findMeshCollectionForMDF,
                              resolveSourcePath, getMDFMaterialName, isMDFCollection, isMeshCollection,
-                             iterMDFMaterialObjects)
-from ..mesh.material_name import MaterialRenameRequest, applyMaterialRename
+                             iterMDFMaterialObjects, MESH_COLLECTION_TYPE, MDF_COLLECTION_TYPE, SFUR_COLLECTION_TYPE)
+from .material_name import MaterialRenameRequest, applyMaterialRename
 from ..mdf.blender_re_mdf import reindexMaterials
 
 
@@ -330,7 +326,7 @@ class WM_OT_CreateMeshCollection(Operator):
 			bpy.context.scene["REMeshLastImportedCollection"] = collection.name
 			bpy.context.scene.collection.children.link(collection)
 			collection.color_tag = "COLOR_01"
-			collection["~TYPE"] = "RE_MESH_COLLECTION"
+			collection["~TYPE"] = MESH_COLLECTION_TYPE
 			bpy.context.scene.re_mdf_toolpanel.meshCollection = collection
 			if self.lodCount > 1:
 				for i in range(self.lodCount):
@@ -366,11 +362,12 @@ def update_uncheckAllItems(self, context):
 
 
 COLLECTION_TYPES = frozenset([
-	"RE_MESH_COLLECTION",
-	"RE_MDF_COLLECTION",
+	MESH_COLLECTION_TYPE,
+	MDF_COLLECTION_TYPE,
+	# Chain and CLSP collection types belong to the sibling RE Chain Editor addons
 	"RE_CHAIN_COLLECTION",
 	"RE_CLSP_COLLECTION",
-	"RE_SFUR_COLLECTION"
+	SFUR_COLLECTION_TYPE
 ])
 
 
@@ -407,6 +404,27 @@ _CHAIN_EXPORT_OPS = {
 	"CLSP": ("re_clsp", "exportfile", "CLSP"),
 }
 
+# Batch export entry -> (operator module, operator name, label, target kwarg) of the
+# formats exported by this addon.
+_LOCAL_EXPORT_OPS = {
+	"MESH": ("re_mesh", "exportfile", "Mesh", "targetCollection"),
+	"MDF": ("re_mdf", "exportfile", "MDF", "targetCollection"),
+	"FBXSKEL": ("re_fbxskel", "exportfile", "FBXSkel", "targetArmature"),
+	"SFUR": ("re_sfur", "exportfile", "SFUR", "targetCollection"),
+}
+
+# Mesh options passed to re_mesh.exportfile by the batch exporter.
+_BATCH_MESH_BOOL_PROPS = (
+	"exportAllLODs",
+	"autoSolveRepeatedUVs",
+	"preserveSharpEdges",
+	"weldSeamNormals",
+	"rotate90",
+	"useBlenderMaterialName",
+	"preserveBoneMatrices",
+	"exportBoundingBoxes",
+)
+
 
 def getFileVersionSuffix(exportType, scene):
 	parts = _FILE_VERSION_KEY_PARTS.get(exportType)
@@ -417,10 +435,6 @@ def getFileVersionSuffix(exportType, scene):
 		if key in scene:
 			return "." + str(scene[key])
 	return ""
-
-
-def determineExportPath(modDirectory, exportType, assetPath, scene):
-	return os.path.join(modDirectory, assetPath + getFileVersionSuffix(exportType, scene))
 
 
 # Collection property holding the file's import path, per export type.
@@ -439,6 +453,30 @@ def determineSourceExportPath(collection, exportType):
 	if sourceKey == "":
 		return ""
 	return resolveSourcePath(collection.get(sourceKey, ""))
+
+
+def _autoDetermineItemPath(item, datablock, scene, modDirectory, allowSourceFallback=False):
+	"""Default item.path from the mod directory layout and the datablock's ~ASSETPATH.
+
+	When allowSourceFallback is set, fall back to the datablock's import folder if no
+	natives asset path can be rebuilt."""
+	if item.path != "":
+		return
+	if modDirectory != "":
+		try:
+			split = splitNativesPath(modDirectory)
+			if split != None:
+				assetPath = datablock.get("~ASSETPATH", None)
+				if assetPath != None:
+					item.path = os.path.join(
+						split[0],
+						assetPath.replace("/", os.sep) + getFileVersionSuffix(item.exportType, scene),
+					)
+		except Exception as err:
+			print(f"Batch Export: Cannot auto determine path for {item.name}: {str(err)}")
+	if allowSourceFallback and item.path == "":
+		# No mod directory layout to rebuild from, so default to the folder the file was imported from
+		item.path = determineSourceExportPath(datablock, item.exportType)
 
 
 def populateCollectionList(itemList, collection, recursionLevel, parentName):
@@ -465,7 +503,7 @@ def populateCollectionList(itemList, collection, recursionLevel, parentName):
 			item.path = collection["BatchExport_path"]
 		# print(f"Batch Export: Loaded previous values for {item.name}")
 
-		if collection["~TYPE"] == "RE_MESH_COLLECTION":
+		if collection["~TYPE"] == MESH_COLLECTION_TYPE:
 			item.exportType = "MESH"
 
 			if "BatchExport_exportAllLODs" in collection:
@@ -482,7 +520,7 @@ def populateCollectionList(itemList, collection, recursionLevel, parentName):
 				except Exception as err:
 					print(f"Failed to load default values for {item.name} - {str(err)}")
 
-		elif collection["~TYPE"] == "RE_MDF_COLLECTION":
+		elif collection["~TYPE"] == MDF_COLLECTION_TYPE:
 			item.exportType = "MDF"
 		elif collection["~TYPE"] == "RE_CHAIN_COLLECTION":
 			if ".chain2" in item.name:
@@ -491,26 +529,11 @@ def populateCollectionList(itemList, collection, recursionLevel, parentName):
 				item.exportType = "CHAIN"
 		elif collection["~TYPE"] == "RE_CLSP_COLLECTION":
 			item.exportType = "CLSP"
-		elif collection["~TYPE"] == "RE_SFUR_COLLECTION":
+		elif collection["~TYPE"] == SFUR_COLLECTION_TYPE:
 			item.exportType = "SFUR"
 
-		if item.path == "":
-			if bpy.context.scene.re_mdf_toolpanel.modDirectory != "":
-				try:
-					split = splitNativesPath(bpy.context.scene.re_mdf_toolpanel.modDirectory)
-					if split != None:
-						assetPath = collection.get("~ASSETPATH", None)
-						if assetPath != None:
-							item.path = determineExportPath(
-								split[0], item.exportType,
-								assetPath.replace("/", os.sep),
-								bpy.context.scene
-							)
-				except Exception as err:
-					print(f"Batch Export: Cannot auto determine path for {item.name}: {str(err)}")
-			if item.path == "":
-				# No mod directory layout to rebuild from, so default to the folder the file was imported from
-				item.path = determineSourceExportPath(collection, item.exportType)
+		_autoDetermineItemPath(item, collection, bpy.context.scene,
+		                       bpy.context.scene.re_mdf_toolpanel.modDirectory, allowSourceFallback=True)
 
 
 class WM_OT_REBatchExporter(Operator):
@@ -562,67 +585,36 @@ class WM_OT_REBatchExporter(Operator):
 				continue
 
 			print(f"Exporting File: {exportItem.name} ({index + 1}/{len(exportItemList)})")
-			os.makedirs(os.path.split(exportItem.path)[0], exist_ok=True)
-			if exportItem.exportType == "MESH":
-				try:
-					bpy.ops.re_mesh.exportfile(
-						filepath=exportItem.path,
-						targetCollection=exportItem.name,
-						exportAllLODs=exportItem.exportAllLODs,
-						autoSolveRepeatedUVs=exportItem.autoSolveRepeatedUVs,
-						preserveSharpEdges=exportItem.preserveSharpEdges,
-						weldSeamNormals=exportItem.weldSeamNormals,
-						rotate90=exportItem.rotate90,
-						useBlenderMaterialName=exportItem.useBlenderMaterialName,
-						preserveBoneMatrices=exportItem.preserveBoneMatrices,
-						exportBoundingBoxes=exportItem.exportBoundingBoxes,
-					)
-				except Exception as err:
-					print(f"Mesh Export Failed: {str(err)}")
-					failCount += 1
-			elif exportItem.exportType == "MDF":
-				try:
-					bpy.ops.re_mdf.exportfile(
-						filepath=exportItem.path,
-						targetCollection=exportItem.name,
-					)
-				except Exception as err:
-					print(f"MDF Export Failed: {str(err)}")
-					failCount += 1
-			elif exportItem.exportType == "FBXSKEL":
-				try:
-					bpy.ops.re_fbxskel.exportfile(
-						filepath=exportItem.path,
-						targetArmature=exportItem.name,
-					)
-				except Exception as err:
-					print(f"FBXSkel Export Failed: {str(err)}")
-					failCount += 1
-			elif exportItem.exportType in _CHAIN_EXPORT_OPS:
-				chainOpModule, chainOpName, chainLabel = _CHAIN_EXPORT_OPS[exportItem.exportType]
-				if hasattr(bpy.types, "OBJECT_PT_chain_object_mode_panel"):
-					try:
-						getattr(getattr(bpy.ops, chainOpModule), chainOpName)(
-							filepath=exportItem.path,
-							targetCollection=exportItem.name,
-						)
-					except Exception as err:
-						print(f"{chainLabel} Export Failed: {str(err)}")
-						failCount += 1
-				else:
+			exportType = exportItem.exportType
+			if exportType in _LOCAL_EXPORT_OPS:
+				opModule, opName, label, targetKey = _LOCAL_EXPORT_OPS[exportType]
+			elif exportType in _CHAIN_EXPORT_OPS:
+				opModule, opName, label = _CHAIN_EXPORT_OPS[exportType]
+				targetKey = "targetCollection"
+				if not hasattr(bpy.types, "OBJECT_PT_chain_object_mode_panel"):
 					print("RE Chain Editor is not installed. Skipping batch export entry.")
 					failCount += 1
-			elif exportItem.exportType == "SFUR":
-				try:
-					bpy.ops.re_sfur.exportfile(
-						filepath=exportItem.path,
-						targetCollection=exportItem.name,
-					)
-				except Exception as err:
-					print(f"SFUR Export Failed: {str(err)}")
-					failCount += 1
+					continue
 			else:
-				print(f"Unsupported File Type ({exportItem.exportType}), skipping")
+				print(f"Unsupported File Type ({exportType}), skipping")
+				failCount += 1
+				continue
+
+			kwargs = {"filepath": exportItem.path, targetKey: exportItem.name}
+			if exportType == "MESH":
+				for propName in _BATCH_MESH_BOOL_PROPS:
+					kwargs[propName] = getattr(exportItem, propName)
+
+			try:
+				directory = os.path.dirname(exportItem.path)
+				if directory:
+					os.makedirs(directory, exist_ok=True)
+				ret = getattr(getattr(bpy.ops, opModule), opName)(**kwargs)
+				if exportType == "MESH" and "FINISHED" not in ret:
+					print(f"{label} Export Failed: {ret}")
+					failCount += 1
+			except Exception as err:
+				print(f"{label} Export Failed: {str(err)}")
 				failCount += 1
 		if failCount != 0:
 			showErrorMessageBox(
@@ -679,20 +671,8 @@ class WM_OT_REBatchExporter(Operator):
 				item.enabled = bool(armatureObj["BatchExport_enabled"])
 			if "BatchExport_path" in armatureObj:
 				item.path = armatureObj["BatchExport_path"]
-			if item.path == "":
-				if bpy.context.scene.re_mdf_toolpanel.modDirectory != "":
-					try:
-						split = splitNativesPath(bpy.context.scene.re_mdf_toolpanel.modDirectory)
-						if split != None:
-							assetPath = armatureObj.get("~ASSETPATH", None)
-							if assetPath != None:
-								item.path = determineExportPath(
-									split[0], item.exportType, 
-									assetPath.replace("/", os.sep),
-									bpy.context.scene
-								)
-					except Exception as err:
-						print(f"Batch Export: Cannot auto determine path for {item.name}: {str(err)}")
+			_autoDetermineItemPath(item, armatureObj, bpy.context.scene,
+			                       bpy.context.scene.re_mdf_toolpanel.modDirectory)
 		if self.skipPrompt:
 			return self.execute(context)
 		else:
@@ -786,8 +766,7 @@ class WM_OT_QuickBatchExport(Operator):
 	bl_description = "Single click batch export. Works the same as RE Batch Export but there is no prompt to configure settings.\nThe previous settings of RE Batch Export are used."
 
 	def execute(self, context):
-		bpy.ops.re_mesh.batch_exporter()
-		return {'FINISHED'}
+		return bpy.ops.re_mesh.batch_exporter("INVOKE_DEFAULT", skipPrompt=True)
 
 
 # Registration

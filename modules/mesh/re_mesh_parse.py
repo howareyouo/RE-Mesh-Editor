@@ -1,3 +1,4 @@
+from typing import NamedTuple
 import numpy as np
 from .file_re_mesh import Matrix4x4, AABB, Sphere, capturePragmataBlendHeader, setAABB
 from .mesh_versions import (MESH_FILE_VERSION_SF6, PRAGMATA_INTERNAL_MESH_VERSION,
@@ -116,19 +117,29 @@ def ReadCompressedPosBuffer(vertexPosBuffer, bitFlag, center, relOffset, posDeco
 	return posArray
 
 
-# (typing, name, stride, reader, writer stream key, SubMesh fields in reader-output order)
+class VertexElementSpec(NamedTuple):
+	# (typing, name, stride, reader, writer stream key, SubMesh fields in reader-output order)
+	typing: int
+	name: str
+	stride: int
+	reader: object
+	streamKey: object
+	fields: tuple
+
+
 VERTEX_ELEMENTS = (
-	(0, "Position", 12, ReadPosBuffer, "vertexPos", ("vertexPosList",)),
-	(1, "NorTan", 8, ReadNorTanBuffer, "norTan", ("normalList", "tangentList")),
-	(2, "UV", 4, ReadUVBuffer, "uv", ("uvList",)),
-	(3, "UV2", 4, ReadUVBuffer, "uv2", ("uv2List",)),
-	(4, "Weight", 16, ReadWeightBuffer, "weight", ("weightIndicesList", "weightList")),
-	(5, "Color", 4, ReadColorBuffer, "color", ("colorList",)),
-	(6, "SF6UnknownVertexDataType", 4, ReadColorBuffer, None, ()),
-	(7, "ExtraWeight", 16, ReadWeightBuffer, "extraWeight", ("extraWeightIndicesList", "extraWeightList")),
+	VertexElementSpec(0, "Position", 12, ReadPosBuffer, "vertexPos", ("vertexPosList",)),
+	VertexElementSpec(1, "NorTan", 8, ReadNorTanBuffer, "norTan", ("normalList", "tangentList")),
+	VertexElementSpec(2, "UV", 4, ReadUVBuffer, "uv", ("uvList",)),
+	VertexElementSpec(3, "UV2", 4, ReadUVBuffer, "uv2", ("uv2List",)),
+	VertexElementSpec(4, "Weight", 16, ReadWeightBuffer, "weight", ("weightIndicesList", "weightList")),
+	VertexElementSpec(5, "Color", 4, ReadColorBuffer, "color", ("colorList",)),
+	VertexElementSpec(6, "SF6UnknownVertexDataType", 4, ReadColorBuffer, None, ()),
+	VertexElementSpec(7, "ExtraWeight", 16, ReadWeightBuffer, "extraWeight", ("extraWeightIndicesList", "extraWeightList")),
 )
-SECONDARY_WEIGHT_ELEMENT = (None, "SecondaryWeight", None, ReadWeightBuffer, None,
-                            ("secondaryWeightIndicesList", "secondaryWeightList"))
+SECONDARY_WEIGHT_ELEMENT = VertexElementSpec(None, "SecondaryWeight", None, ReadWeightBuffer, None,
+                                             ("secondaryWeightIndicesList", "secondaryWeightList"))
+ALL_VERTEX_ELEMENTS = VERTEX_ELEMENTS + (SECONDARY_WEIGHT_ELEMENT,)
 
 
 def ReadBlendShapeByteBuffer(blendShapeBuffer, tags):
@@ -151,14 +162,17 @@ def ReadBlendShapeShortBuffer(blendShapeBuffer, tags):
 	return blendShapeArray
 
 
-BLEND_SHAPE_ELEMENTS = (
-	(4, ReadBlendShapeByteBuffer),
-	(8, ReadBlendShapeShortBuffer),
-)
+# BlendShapeData.typing: 0 = byte packed 11/10/11 (stride 4), 1 = short 4H (stride 8);
+# typing 2 is Pragmata and decoded separately. (Previously indexed a 2-tuple by typing,
+# which worked for 0/1 but broke if anyone looked up by stride or other typing.)
+BLEND_SHAPE_READERS = {
+	0: (4, ReadBlendShapeByteBuffer),
+	1: (8, ReadBlendShapeShortBuffer),
+}
 
 
 def ReadVertexElementBuffers(vertexElementList, vertexBuffer, tagSet):
-	vertexDict = dict.fromkeys(element[1] for element in VERTEX_ELEMENTS + (SECONDARY_WEIGHT_ELEMENT,))
+	vertexDict = dict.fromkeys(element.name for element in ALL_VERTEX_ELEMENTS)
 	lastIndex = len(vertexElementList) - 1
 	importedElementsSet = set()
 	for index, vertexElement in enumerate(vertexElementList):
@@ -169,7 +183,9 @@ def ReadVertexElementBuffers(vertexElementList, vertexBuffer, tagSet):
 			bufferEnd = posOffset + (stride * len(vertexDict["Position"]))
 		else:
 			bufferEnd = int(vertexElementList[index + 1]['posStartOffset'])
-		_, elementName, _, readElement, _, _ = VERTEX_ELEMENTS[int(vertexElement['typing'])]
+		element = VERTEX_ELEMENTS[int(vertexElement['typing'])]
+		elementName = element.name
+		readElement = element.reader
 		# print(f"{elementName} start {str(posOffset)} end {str(bufferEnd)} size {str(bufferEnd-posOffset)}")
 		# print(elementName)
 
@@ -369,12 +385,56 @@ def remapBlendShapeDeltas(blendShapeDeltas, aabb, zeroIsSentinel=False):
 	return blendShapeDeltas
 
 
+def _decodeLegacyLODBlendShapes(reMesh, blendShapeLODData, blendShapeBuffer,
+                                currentBlendShapeOffset, currentBlendShapeNameIndex, blendShapeDict):
+	"""Decode one LOD's legacy blend shape deltas into blendShapeDict; return (endOffset, nextNameIndex)."""
+	blendShapeTags = set()  # Unused currently but there if needed in the future
+	bufferStride, readBlendShape = BLEND_SHAPE_READERS[blendShapeLODData.typing]
+
+	# Only parse current LOD's blend shape data instead of the whole buffer
+	endOffset = currentBlendShapeOffset + (blendShapeLODData.vertCount * bufferStride)
+	blendShapeDeltas = readBlendShape(
+		blendShapeBuffer[currentBlendShapeOffset:endOffset], tags=blendShapeTags)
+
+	currentDeltaOffset = 0
+	# TODO - Blend shape vertex count can span across meshes, add list of vertex ranges for every sub mesh
+	for blendTargetIndex, blendTarget in enumerate(blendShapeLODData.blendTargetList):
+
+		for blendNameIndex in range(0, blendTarget.blendShapeNum):
+			blendShapeName = reMesh.rawNameList[
+				reMesh.blendShapeNameRemapList[currentBlendShapeNameIndex + blendNameIndex]]
+
+			# SF6+ spans several sub meshes per blend target (one range per entry),
+			# legacy files have the single (startIndex, vertCount) pair on the target
+			if blendTarget.subMeshEntryCount != 0:  # If Version >= SF6
+				vertexRanges = [(subMeshEntry.subMeshVertexStartIndex, subMeshEntry.vertCount)
+				                for subMeshEntry in blendTarget.subMeshEntryList]
+			else:
+				vertexRanges = [(blendTarget.subMeshVertexStartIndex, blendTarget.vertCount)]
+			for startVertexIndex, vertCount in vertexRanges:
+				blendShapeEntry = BlendShape()
+				blendShapeEntry.blendShapeName = blendShapeName
+				blendShapeEntry.deltas = blendShapeDeltas[
+					currentDeltaOffset:currentDeltaOffset + vertCount]
+				aabb = blendShapeLODData.aabbList[blendTargetIndex]
+				blendShapeEntry.deltas = remapBlendShapeDeltas(
+					blendShapeEntry.deltas, aabb,
+					zeroIsSentinel=reMesh.meshVersion == MESH_FILE_VERSION_SF6)
+
+				currentDeltaOffset += vertCount
+				blendShapeDict.setdefault(startVertexIndex, []).append(blendShapeEntry)
+
+		currentBlendShapeNameIndex += blendTarget.blendShapeNum
+	return endOffset, currentBlendShapeNameIndex
+
+
 def parseLODStructure(reMesh, targetLODList, vertexDictList, faceBufferList, usedVertexOffsetDictList,
                       blendShapeBuffer=None, parseBlendShapes=True,
                       wildsBlendShapeDict=None):
 	lodList = []
 	currentBlendShapeOffset = 0
-	blendShapeDict = {}
+	# blendShapeNameRemapList is file-global, so the name index accumulates across LODs.
+	currentBlendShapeNameIndex = 0
 	for lodIndex, lodGroup in enumerate(targetLODList):
 
 		# BLEND SHAPES - LOD level
@@ -388,50 +448,14 @@ def parseLODStructure(reMesh, targetLODList, vertexDictList, faceBufferList, use
 			blendShapeLODData = None
 		if wildsBlendShapeDict is not None:
 			blendShapeDict = wildsBlendShapeDict.get(lodIndex, {})
+		else:
+			# Legacy blend shapes belong to this LOD only; never share across LODs.
+			blendShapeDict = {}
 
-		# BLEND SHAPES - submesh
-		currentBlendShapeNameIndex = 0
-		currentBlendDeltaOffset = 0
 		if blendShapeLODData != None:
-			blendShapeTags = set()  # Unused currently but there if needed in the future
-			bufferStride, readBlendShape = BLEND_SHAPE_ELEMENTS[blendShapeLODData.typing]
-
-			# Only parse current LOD's blend shape data instead of the whole buffer
-			endOffset = currentBlendShapeOffset + (blendShapeLODData.vertCount * bufferStride)
-			blendShapeDeltas = readBlendShape(
-				blendShapeBuffer[currentBlendShapeOffset:endOffset], tags=blendShapeTags)
-			currentBlendShapeOffset = endOffset
-
-			currentDeltaOffset = 0
-			# TODO - Blend shape vertex count can span across meshes, add list of vertex ranges for every sub mesh
-			for blendTargetIndex, blendTarget in enumerate(blendShapeLODData.blendTargetList):
-
-				for blendNameIndex in range(0, blendTarget.blendShapeNum):
-					blendShapeName = reMesh.rawNameList[
-						reMesh.blendShapeNameRemapList[currentBlendShapeNameIndex + blendNameIndex]]
-
-					# print(blendShapeEntry.blendShapeName)
-					# SF6+ spans several sub meshes per blend target (one range per entry),
-					# legacy files have the single (startIndex, vertCount) pair on the target
-					if blendTarget.subMeshEntryCount != 0:  # If Version >= SF6
-						vertexRanges = [(subMeshEntry.subMeshVertexStartIndex, subMeshEntry.vertCount)
-										for subMeshEntry in blendTarget.subMeshEntryList]
-					else:
-						vertexRanges = [(blendTarget.subMeshVertexStartIndex, blendTarget.vertCount)]
-					for startVertexIndex, vertCount in vertexRanges:
-						blendShapeEntry = BlendShape()
-						blendShapeEntry.blendShapeName = blendShapeName
-						blendShapeEntry.deltas = blendShapeDeltas[
-							currentBlendDeltaOffset:currentBlendDeltaOffset + vertCount]
-						aabb = blendShapeLODData.aabbList[blendTargetIndex]
-						blendShapeEntry.deltas = remapBlendShapeDeltas(
-							blendShapeEntry.deltas, aabb,
-							zeroIsSentinel=reMesh.meshVersion == MESH_FILE_VERSION_SF6)
-
-						currentBlendDeltaOffset += vertCount
-						blendShapeDict.setdefault(startVertexIndex, []).append(blendShapeEntry)
-
-				currentBlendShapeNameIndex += blendTarget.blendShapeNum
+			currentBlendShapeOffset, currentBlendShapeNameIndex = _decodeLegacyLODBlendShapes(
+				reMesh, blendShapeLODData, blendShapeBuffer, currentBlendShapeOffset,
+				currentBlendShapeNameIndex, blendShapeDict)
 
 		lod = LODLevel()
 		lod.lodDistance = lodGroup.distance
@@ -474,11 +498,11 @@ def parseLODStructure(reMesh, targetLODList, vertexDictList, faceBufferList, use
 					submesh.faceList = ReadIntFaceBuffer(faceBuffer[faceStart:faceEnd])
 				else:
 					submesh.faceList = ReadFaceBuffer(faceBuffer[faceStart:faceEnd])
-				for _, elementName, _, _, _, subMeshFields in VERTEX_ELEMENTS + (SECONDARY_WEIGHT_ELEMENT,):
-					elementValues = vertexDict.get(elementName)
+				for element in ALL_VERTEX_ELEMENTS:
+					elementValues = vertexDict.get(element.name)
 					if elementValues is not None:
 						elementValues = elementValues if isinstance(elementValues, tuple) else (elementValues,)
-						for fieldName, fieldValues in zip(subMeshFields, elementValues):
+						for fieldName, fieldValues in zip(element.fields, elementValues):
 							setattr(submesh, fieldName, fieldValues[meshInfo.vertexStartIndex:bufferEnd])
 
 				# if blendShapeLODData != None:
@@ -516,84 +540,30 @@ class ParsedREMesh:
 		# Consumed on Blender import as vertex attributes; see docs/PRAGMATA.md.
 		self.pragmataBlendAux = None
 
-	def ParseREMesh(self, reMesh, importOptions={"importAllLOD": True, "importShadowMesh": True,
-	                                             "importOcclusionMesh": True, "importBlendShapes": True}):
+	def ParseREMesh(self, reMesh, importOptions=None):
 
 		self.isMPLY = reMesh.isMPLY
 		usedVertexOffsetDictList = []
 		lodOffsetDict = dict()  # Used for linking shadow mesh lods to main mesh lods
 		self.nameList = reMesh.rawNameList
 		self.boneNameRemapList = reMesh.boneNameRemapList
+		# Parse Materials
+		_fillMaterialNames(reMesh, self.materialNameList)
+
 		# Parse Skeleton
-		for remapIndex in reMesh.materialNameRemapList:
-			if remapIndex < len(reMesh.rawNameList):
-				self.materialNameList.append(reMesh.rawNameList[remapIndex])
-			else:
-				self.materialNameList.append(f"INVALID_MATERIAL_{remapIndex}")
-
-		# Empty material remap: derive names from the highest material index used
-		# by any LOD, so corrupt/edge-case files import instead of crashing
-		# (ported from REME v0.73).
-		if not self.materialNameList and reMesh.lodHeader is not None:
-			maxMaterialIndex = -1
-			for lodGroup in reMesh.lodHeader.lodGroupList:
-				for meshGroup in lodGroup.meshGroupList:
-					for meshInfo in meshGroup.vertexInfoList:
-						maxMaterialIndex = max(maxMaterialIndex, meshInfo.materialIndex)
-
-			for materialIndex in range(maxMaterialIndex + 1):
-				if materialIndex < len(reMesh.rawNameList):
-					self.materialNameList.append(reMesh.rawNameList[materialIndex])
-				else:
-					self.materialNameList.append(f"Material_{materialIndex:03d}")
-
 		if reMesh.skeletonHeader != None:
 			self.skeleton = Skeleton()
-			self.skeleton.weightedBones = []
-
-			for remapIndex in reMesh.skeletonHeader.boneRemapList:
-				self.skeleton.weightedBones.append(reMesh.rawNameList[reMesh.boneNameRemapList[remapIndex]])
-			# I hope this doesn't cause weird issues somewhere, the root bone isn't counted in the remap table but it is used by some meshes and that causes issues
-			# EX F:\RE2RT_EXTRACT\re_chunk_000\natives\STM\ObjectRoot\SetModel\sm4x_Gimmick\sm42\sm42_253_Switch01A\sm42_253_Switch01A_00md.mesh.2109108288
-			# Check if the root bone is weighted and add it to the weighted bone list
-
-			# Update: turns out this was right but the root bone is supposed to be the last bone in the list, not the first
-			if reMesh.boneBoundingBoxHeader != None and reMesh.skeletonHeader.remapCount != reMesh.boneBoundingBoxHeader.count:
-				self.skeleton.weightedBones.append(reMesh.rawNameList[reMesh.boneNameRemapList[0]])
-			#Set lookup instead of a linear list scan per bone (O(n*m) -> O(n))
-			weightedBoneSet = set(self.skeleton.weightedBones)
-			weightedBoneIndex = 0
-			for i in range(reMesh.skeletonHeader.boneCount):
-				# print(i)
-				bone = ParsedBone()
-				bone.boneName = reMesh.rawNameList[reMesh.boneNameRemapList[i]]
-				bone.boneIndex = i
-				bone.parentIndex = reMesh.skeletonHeader.boneInfoList[i].boneParent
-				bone.nextSiblingIndex = reMesh.skeletonHeader.boneInfoList[i].boneSibling
-				bone.nextChildIndex = reMesh.skeletonHeader.boneInfoList[i].boneChild
-				bone.symmetryBoneIndex = reMesh.skeletonHeader.boneInfoList[i].boneSymmetric
-				bone.useSecondaryWeight = reMesh.skeletonHeader.boneInfoList[i].useSecondaryWeight
-				bone.worldMatrix = reMesh.skeletonHeader.worldMatList[i]
-				bone.localMatrix = reMesh.skeletonHeader.localMatList[i]
-				bone.inverseMatrix = reMesh.skeletonHeader.inverseMatList[i]
-
-				if bone.boneName in weightedBoneSet:
-					try:
-						bone.boundingBox = reMesh.boneBoundingBoxHeader.bboxList[weightedBoneIndex]
-						weightedBoneIndex += 1
-					except IndexError:
-						print("WARNING: Missing bone bounding box, likely incorrectly exported mesh mod")
-				self.skeleton.boneList.append(bone)
+			_fillSkeletonBones(reMesh, self.skeleton)
 
 		# Parse Vertex Buffer
+		vertexDictList = []
+		faceBufferList = []
+		blendShapeBuffer = b""
 		if reMesh.meshBufferHeader != None:
 			tags = set()
 			if reMesh.meshVersion in SIX_WEIGHT_MESH_FILE_VERSIONS or reMesh.fileHeader.version == PRAGMATA_INTERNAL_MESH_VERSION:  # Street Fighter 6 mesh version + MH Wilds, #Pragmata internal mesh version uses 6 weight but RE9 uses 8
 				tags.add("SixWeightCompressed")  # Add tag to parse compressed weights
 			# if duplicate in vertexelementlist, add shadowLOD tag
-
-			vertexDictList = []
-			faceBufferList = []
 
 			vertexDictList.append(ReadVertexElementBuffers(reMesh.meshBufferHeader.vertexElementList,
 			                                               reMesh.meshBufferHeader.vertexBuffer, tags))
@@ -615,48 +585,15 @@ class ParsedREMesh:
 			# tags.add("shadowLOD")
 			# shadowVertexDict = ReadVertexElementBuffers(reMesh.meshBufferHeader.vertexElementList, reMesh.meshBufferHeader.vertexBuffer,tags)
 			# Parse Blend Shapes
-			vertexCount = len(vertexDictList[-1]["Position"])
+			vertexCount = len(vertexDictList[0]["Position"])  # Main buffer is index 0 (streaming buffers follow)
 			lastElement = reMesh.meshBufferHeader.vertexElementList[-1]
 			blendShapeStartPos = int(lastElement['posStartOffset']) + vertexCount * int(lastElement['stride'])
 			blendShapeBuffer = reMesh.meshBufferHeader.vertexBuffer[blendShapeStartPos:]
 			# Typing-2 aux/map split and raw skinning streams are Pragmata-only.
 			# Do not stamp pragmata_* attributes onto other games' skinned meshes.
 			if isPragmataMeshFileVersion(reMesh.meshVersion):
-				vtx = reMesh.meshBufferHeader.vertexBuffer
-				streams = {}
-				for el in reMesh.meshBufferHeader.vertexElementList:
-					if int(el['typing']) == 4 and int(el['stride']) == 16:
-						streams["weight"] = bytes(
-							vtx[int(el['posStartOffset']) : int(el['posStartOffset']) + vertexCount * 16]
-						)
-					elif int(el['typing']) == 7 and int(el['stride']) == 16:
-						streams["extraW"] = bytes(
-							vtx[int(el['posStartOffset']) : int(el['posStartOffset']) + vertexCount * 16]
-						)
-				sun2 = getattr(reMesh.meshBufferHeader, "sunbreakSecondUnknown", 0) or 0
-				deltaOff = sun2 >> 32
-				aux = extra = vmap = None
-				if deltaOff > blendShapeStartPos:
-					auxBlob = bytes(vtx[blendShapeStartPos:deltaOff])
-					# Retail typing-2 tail: 16 bytes/vert + 896-byte extra + u32 vert map.
-					# Deltas start at sun2.hi — do not treat aux as shape-key data. docs/PRAGMATA.md.
-					if len(auxBlob) == vertexCount * 20 + 896:
-						extra = auxBlob[vertexCount * 16 : vertexCount * 16 + 896]
-						vmap = auxBlob[vertexCount * 16 + 896 :]
-						aux = auxBlob[: vertexCount * 16]
-					else:
-						aux = auxBlob
-					blendShapeBuffer = vtx[deltaOff:]
-				self.pragmataBlendAux = {
-					"aux": aux,
-					"auxExtra": extra,
-					"map": vmap,
-					"veSize": reMesh.meshBufferHeader.vertexElementSize,
-					"unkn1": reMesh.meshBufferHeader.unkn1,
-					"nverts": vertexCount,
-					"weight": streams.get("weight"),
-					"extraW": streams.get("extraW"),
-				}
+				blendShapeBuffer, self.pragmataBlendAux = _extractPragmataBlendAux(
+					reMesh, vertexCount, blendShapeStartPos)
 				if (
 					reMesh.blendShapeHeader is not None
 					and reMesh.blendShapeHeader.blendShapeList
@@ -704,79 +641,186 @@ class ParsedREMesh:
 			                                              parseBlendShapes=False)
 
 		if self.isMPLY:
+			self.mainMeshLODList, self.materialNameList = _buildMPLYLODs(reMesh, self.boundingBox)
 
-			minAABB = reMesh.meshletLayout.meshletHeader.minAABB
-			maxAABB = reMesh.meshletLayout.meshletHeader.maxAABB
-			setAABB(self.boundingBox, minAABB, maxAABB)
 
-			AABBCenter = (np.array(minAABB) + np.array(maxAABB)) / 2
-			AABBOffset = np.array(reMesh.meshletBVH.offset)
-			AABBScale = reMesh.meshletBVH.scale
-			# Pre-compute HALF_VEC for offset calculation (avoids np.array per cluster)
-			HALF_VEC = np.float32(0.5)
-			print("Parsing MPLY.")
-			self.mainMeshLODList = []
-			self.materialNameList = reMesh.rawNameList
-			for lodIndex in range(0, reMesh.meshletLayout.gpuMeshletHeader.lodNum):
-				lod = LODLevel()
-				lod.lodDistance = reMesh.meshletLayout.gpuMeshletHeader.lodFactor
-				group = VisconGroup()
-				group.visconGroupNum = 0
+def _fillMaterialNames(reMesh, materialNameList):
+	"""Fill materialNameList in place from materialNameRemapList (or LOD material indices when empty)."""
+	for remapIndex in reMesh.materialNameRemapList:
+		if remapIndex < len(reMesh.rawNameList):
+			materialNameList.append(reMesh.rawNameList[remapIndex])
+		else:
+			materialNameList.append(f"INVALID_MATERIAL_{remapIndex}")
 
-				for submeshIndex, clusterHeader in enumerate(
-						reMesh.meshletBVH.clusterHeaderLODList[lodIndex]):
-					submesh = SubMesh()
-					submesh.materialIndex = clusterHeader.bitfield.fields.materialId
-					submesh.subMeshIndex = submeshIndex
-					meshEntry = reMesh.clusterInfoLayout.lodList[lodIndex].entryList[submeshIndex]
+	# Empty material remap: derive names from the highest material index used
+	# by any LOD, so corrupt/edge-case files import instead of crashing
+	# (ported from REME v0.73).
+	if not materialNameList and reMesh.lodHeader is not None:
+		maxMaterialIndex = -1
+		for lodGroup in reMesh.lodHeader.lodGroupList:
+			for meshGroup in lodGroup.meshGroupList:
+				for meshInfo in meshGroup.vertexInfoList:
+					maxMaterialIndex = max(maxMaterialIndex, meshInfo.materialIndex)
 
-					tags = set()
+		for materialIndex in range(maxMaterialIndex + 1):
+			if materialIndex < len(reMesh.rawNameList):
+				materialNameList.append(reMesh.rawNameList[materialIndex])
+			else:
+				materialNameList.append(f"Material_{materialIndex:03d}")
 
-					# Calculate bounding box (meshEntry values are already numpy arrays)
-					submesh.boundingBox = AABB()
 
-					# Use pre-stored numpy arrays from ClusterInfo - no np.array() overhead
-					subAABBMin = (meshEntry.bboxAABBCenter - meshEntry.bboxExtent) * AABBScale + AABBOffset
-					subAABBMax = (meshEntry.bboxAABBCenter + meshEntry.bboxExtent) * AABBScale + AABBOffset
-					submesh.relPos = (0.0, 0.0, 0.0)
+def _fillSkeletonBones(reMesh, skeleton):
+	"""Fill skeleton.weightedBones and skeleton.boneList from reMesh's skeleton header."""
+	skeleton.weightedBones = []
 
-					submesh.boundingBox.min.x = subAABBMin[0]
-					submesh.boundingBox.min.y = subAABBMin[1]
-					submesh.boundingBox.min.z = subAABBMin[2]
+	for remapIndex in reMesh.skeletonHeader.boneRemapList:
+		skeleton.weightedBones.append(reMesh.rawNameList[reMesh.boneNameRemapList[remapIndex]])
+	# I hope this doesn't cause weird issues somewhere, the root bone isn't counted in the remap table but it is used by some meshes and that causes issues
+	# EX F:\RE2RT_EXTRACT\re_chunk_000\natives\STM\ObjectRoot\SetModel\sm4x_Gimmick\sm42\sm42_253_Switch01A\sm42_253_Switch01A_00md.mesh.2109108288
+	# Check if the root bone is weighted and add it to the weighted bone list
 
-					submesh.boundingBox.max.x = subAABBMax[0]
-					submesh.boundingBox.max.y = subAABBMax[1]
-					submesh.boundingBox.max.z = subAABBMax[2]
+	# Update: turns out this was right but the root bone is supposed to be the last bone in the list, not the first
+	if reMesh.boneBoundingBoxHeader != None and reMesh.skeletonHeader.remapCount != reMesh.boneBoundingBoxHeader.count:
+		skeleton.weightedBones.append(reMesh.rawNameList[reMesh.boneNameRemapList[0]])
+	#Set lookup instead of a linear list scan per bone (O(n*m) -> O(n))
+	weightedBoneSet = set(skeleton.weightedBones)
+	weightedBoneIndex = 0
+	for i in range(reMesh.skeletonHeader.boneCount):
+		# print(i)
+		bone = ParsedBone()
+		bone.boneName = reMesh.rawNameList[reMesh.boneNameRemapList[i]]
+		bone.boneIndex = i
+		bone.parentIndex = reMesh.skeletonHeader.boneInfoList[i].boneParent
+		bone.nextSiblingIndex = reMesh.skeletonHeader.boneInfoList[i].boneSibling
+		bone.nextChildIndex = reMesh.skeletonHeader.boneInfoList[i].boneChild
+		bone.symmetryBoneIndex = reMesh.skeletonHeader.boneInfoList[i].boneSymmetric
+		bone.useSecondaryWeight = reMesh.skeletonHeader.boneInfoList[i].useSecondaryWeight
+		bone.worldMatrix = reMesh.skeletonHeader.worldMatList[i]
+		bone.localMatrix = reMesh.skeletonHeader.localMatList[i]
+		bone.inverseMatrix = reMesh.skeletonHeader.inverseMatList[i]
 
-					# Use pre-computed scale/offset and numpy arrays from ClusterInfo
-					relOffset = meshEntry.bboxAABBCenter - HALF_VEC
-					submesh.vertexPosList = ReadCompressedPosBuffer(
-						meshEntry.posBuffer, meshEntry.bitFlag,
-						meshEntry.partAABBCenter, relOffset,
-						posDecodeScale=meshEntry.posDecodeScale,
-						posDecodeOffset=meshEntry.posDecodeOffset
-					)
-					if meshEntry.bitFlag.flags.isMeshletNoTangent:
-						submesh.normalList = ReadNorBuffer(meshEntry.normalBuffer, tags)
-					else:
-						normalList, tangentList = ReadNorTanBuffer(meshEntry.normalBuffer, tags)
-						submesh.normalList = normalList
-						submesh.tangentList = tangentList
+		if bone.boneName in weightedBoneSet:
+			bboxIdx = weightedBoneIndex
+			weightedBoneIndex += 1
+			if reMesh.boneBoundingBoxHeader is not None and bboxIdx < len(reMesh.boneBoundingBoxHeader.bboxList):
+				bone.boundingBox = reMesh.boneBoundingBoxHeader.bboxList[bboxIdx]
+			else:
+				print("WARNING: Missing bone bounding box, likely incorrectly exported mesh mod")
+		skeleton.boneList.append(bone)
 
-					submesh.uvList = ReadUVBuffer(meshEntry.uvBuffer, tags)
-					if meshEntry.uv2Buffer is not None:
-						submesh.uv2List = ReadUVBuffer(meshEntry.uv2Buffer, tags)
-					if meshEntry.colorBuffer is not None:
-						submesh.colorList = ReadColorBuffer(meshEntry.colorBuffer, tags)
-					if reMesh.streamingBuffer is not None:
-						faceStartOffset = clusterHeader.indexOffsetBytes
-						faceEndOffset = clusterHeader.indexOffsetBytes + (
-									clusterHeader.bitfield.fields.indexCount * 2)
-						submesh.faceList = ReadFaceBuffer(
-							reMesh.streamingBuffer[faceStartOffset:faceEndOffset])
-					else:
-						submesh.faceList = ReadFaceBuffer(meshEntry.faceBuffer)
 
-					group.subMeshList.append(submesh)
-				lod.visconGroupList.append(group)
-				self.mainMeshLODList.append(lod)
+def _extractPragmataBlendAux(reMesh, vertexCount, blendShapeStartPos):
+	"""Slice Pragmata type-4/7 weight streams and the aux/extra/map tail.
+
+	Returns (blendShapeBuffer, pragmataBlendAux) without mutating reMesh.
+	"""
+	mbh = reMesh.meshBufferHeader
+	vtx = mbh.vertexBuffer
+	blendShapeBuffer = vtx[blendShapeStartPos:]
+	streams = {}
+	for el in mbh.vertexElementList:
+		if int(el['typing']) == 4 and int(el['stride']) == 16:
+			streams["weight"] = bytes(
+				vtx[int(el['posStartOffset']) : int(el['posStartOffset']) + vertexCount * 16]
+			)
+		elif int(el['typing']) == 7 and int(el['stride']) == 16:
+			streams["extraW"] = bytes(
+				vtx[int(el['posStartOffset']) : int(el['posStartOffset']) + vertexCount * 16]
+			)
+	sun2 = getattr(mbh, "sunbreakSecondUnknown", 0) or 0
+	deltaOff = sun2 >> 32
+	aux = extra = vmap = None
+	if deltaOff > blendShapeStartPos:
+		auxBlob = bytes(vtx[blendShapeStartPos:deltaOff])
+		# Retail typing-2 tail: 16 bytes/vert + 896-byte extra + u32 vert map.
+		# Deltas start at sun2.hi — do not treat aux as shape-key data. docs/PRAGMATA.md.
+		if len(auxBlob) == vertexCount * 20 + 896:
+			extra = auxBlob[vertexCount * 16 : vertexCount * 16 + 896]
+			vmap = auxBlob[vertexCount * 16 + 896 :]
+			aux = auxBlob[: vertexCount * 16]
+		else:
+			aux = auxBlob
+		blendShapeBuffer = vtx[deltaOff:]
+	pragmataBlendAux = {
+		"aux": aux,
+		"auxExtra": extra,
+		"map": vmap,
+		"veSize": mbh.vertexElementSize,
+		"unkn1": mbh.unkn1,
+		"nverts": vertexCount,
+		"weight": streams.get("weight"),
+		"extraW": streams.get("extraW"),
+	}
+	return blendShapeBuffer, pragmataBlendAux
+
+
+def _buildMPLYLODs(reMesh, boundingBox):
+	"""Build MPLY mainMeshLODList and materialNameList, filling boundingBox in place."""
+	minAABB = reMesh.meshletLayout.meshletHeader.minAABB
+	maxAABB = reMesh.meshletLayout.meshletHeader.maxAABB
+	setAABB(boundingBox, minAABB, maxAABB)
+
+	AABBOffset = np.array(reMesh.meshletBVH.offset)
+	AABBScale = reMesh.meshletBVH.scale
+	# Pre-compute HALF_VEC for offset calculation (avoids np.array per cluster)
+	HALF_VEC = np.float32(0.5)
+	print("Parsing MPLY.")
+	mainMeshLODList = []
+	materialNameList = reMesh.rawNameList
+	# MPLY readers only read tags (none mutate it), so one set is shared for the build.
+	tags = set()
+	for lodIndex in range(0, reMesh.meshletLayout.gpuMeshletHeader.lodNum):
+		lod = LODLevel()
+		lod.lodDistance = reMesh.meshletLayout.gpuMeshletHeader.lodFactor
+		group = VisconGroup()
+		group.visconGroupNum = 0
+
+		for submeshIndex, clusterHeader in enumerate(
+				reMesh.meshletBVH.clusterHeaderLODList[lodIndex]):
+			submesh = SubMesh()
+			submesh.materialIndex = clusterHeader.bitfield.fields.materialId
+			submesh.subMeshIndex = submeshIndex
+			meshEntry = reMesh.clusterInfoLayout.lodList[lodIndex].entryList[submeshIndex]
+
+			# Calculate bounding box (meshEntry values are already numpy arrays)
+			submesh.boundingBox = AABB()
+
+			# Use pre-stored numpy arrays from ClusterInfo - no np.array() overhead
+			subAABBMin = (meshEntry.bboxAABBCenter - meshEntry.bboxExtent) * AABBScale + AABBOffset
+			subAABBMax = (meshEntry.bboxAABBCenter + meshEntry.bboxExtent) * AABBScale + AABBOffset
+			submesh.relPos = (0.0, 0.0, 0.0)
+			setAABB(submesh.boundingBox, subAABBMin, subAABBMax)
+
+			# Use pre-computed scale/offset and numpy arrays from ClusterInfo
+			relOffset = meshEntry.bboxAABBCenter - HALF_VEC
+			submesh.vertexPosList = ReadCompressedPosBuffer(
+				meshEntry.posBuffer, meshEntry.bitFlag,
+				meshEntry.partAABBCenter, relOffset,
+				posDecodeScale=meshEntry.posDecodeScale,
+				posDecodeOffset=meshEntry.posDecodeOffset
+			)
+			if meshEntry.bitFlag.flags.isMeshletNoTangent:
+				submesh.normalList = ReadNorBuffer(meshEntry.normalBuffer, tags)
+			else:
+				normalList, tangentList = ReadNorTanBuffer(meshEntry.normalBuffer, tags)
+				submesh.normalList = normalList
+				submesh.tangentList = tangentList
+
+			submesh.uvList = ReadUVBuffer(meshEntry.uvBuffer, tags)
+			if meshEntry.uv2Buffer is not None:
+				submesh.uv2List = ReadUVBuffer(meshEntry.uv2Buffer, tags)
+			if meshEntry.colorBuffer is not None:
+				submesh.colorList = ReadColorBuffer(meshEntry.colorBuffer, tags)
+			if reMesh.streamingBuffer is not None:
+				faceStartOffset = clusterHeader.indexOffsetBytes
+				faceEndOffset = clusterHeader.indexOffsetBytes + (
+							clusterHeader.bitfield.fields.indexCount * 2)
+				submesh.faceList = ReadFaceBuffer(
+					reMesh.streamingBuffer[faceStartOffset:faceEndOffset])
+			else:
+				submesh.faceList = ReadFaceBuffer(meshEntry.faceBuffer)
+
+			group.subMeshList.append(submesh)
+		lod.visconGroupList.append(group)
+		mainMeshLODList.append(lod)
+	return mainMeshLODList, materialNameList

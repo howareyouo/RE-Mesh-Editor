@@ -1,17 +1,22 @@
 #Author: NSA Cloud
 import os
 import bpy
-import re
 import traceback
-import glob
-import struct
 
 from mathutils import Vector
-from ..gen_functions import isLinux,resolveLinuxPath,fname,readUTF16String,DEBUG_MODE
-from ..blender_utils import arrangeNodeTree,showErrorMessageBox
+from ..gen_functions import isLinux,resolveLinuxPath,fname,DEBUG_MODE,raiseWarning,wildCardFileSearch,planMDFPathLookup,shouldSaveChunkPath
+from ..blender_utils import arrangeNodeTree,showErrorMessageBox,getChunkPathList,addChunkPath,getAddonPreferences
+from ..game_versions import texVersionExtension,gameNameForMDFVersion
 from ..tex.tex_paths import SearchRoot, TEX_EXTENSION, TEX_MATCH_VERSION, findTextureFile
-from .node_factories import addMathNode, addMixColorNode, addSeparateColor
+from ..tex.blender_re_tex import loadTex
+from .file_re_mdf import findSF6CMDUserPath, getSF6CMDMaterialMap, applySF6CMDMaterial
+from .node_factories import addMathNode, addMixColorNode, addSeparateColor, textureNodeType
 from .node_factories import MIX_A_INPUT, MIX_B_INPUT, MIX_FACTOR_INPUT, MIX_RESULT_OUTPUT
+from .node_factories import usedTextureSet,legacyDetailMapGames,alphaBlendShaderTypes,maskAlphaMMTRSet,albedoTypeSet,normalTypeSet,alphaTypeSet,occlusionTypeSet,cmmTypeSet,cmaskTypeSet,emissionTypeSet,albedoVertexColorTypeSet,normalVertexColorTypeSet,NRRTTypes,ATOSTypes,NAMTypes,OCTDTypes,SCOTTypes,MiscMapTypes,re9LeatherDetailTypeSet,sf6DetailMaskTypeSet,sf6DetailNormalTypeSet,sf6DetailRouting,sf6FurTypeSet,sf6FacialWrinkleTypeSet
+from .blender_nodes_re_mdf import addImageNode,addTextureNode,addPropertyNode,dynamicColorMixLayerNodeGroup,getBentNormalNodeGroup,getDualUVMappingNodeGroup,getMHWildsSkinMappingNodeGroup
+from ..ddsconv.directx.texconv import Texconv
+
+
 def getAnisoInputName(nodeBSDF):
 	for inputName in nodeBSDF.inputs.keys():
 		if inputName == "Anisotropic" or "Anisotropic IOR" in inputName:
@@ -105,632 +110,39 @@ def buildRE2FrostedGlass(matInfo, normalNode):
 	return surface.outputs[0]
 
 
-SF6_CMD_TYPES = (
-	0xF3356698, # BlendRate
-	0x982FBF08, # Roughness
-	0x2C5538DD, # Metalness
-	0xAC2691C9, # ColorOption
-	0x123A0E06, # CustomizeColorData
-)
-
-def findSF6CMDUserPath(meshPath, cmdIndex=1, costumeIndex=None):
-	if meshPath is None or ".mesh" not in meshPath:
-		return None
-
-	meshRoot = meshPath.split(".mesh", 1)[0]
-	meshDir = os.path.dirname(meshRoot)
-	meshCostumeDir = os.path.dirname(meshDir)
-	characterDir = os.path.dirname(meshCostumeDir)
-	characterName = os.path.basename(characterDir)
-	meshCostumeName = os.path.basename(meshCostumeDir)
-
-	if meshCostumeName == "000" and costumeIndex is not None:
-		costumeName = str(costumeIndex).zfill(3)
-	else:
-		costumeName = meshCostumeName
-
-	cmdNumber = str(cmdIndex).zfill(3)
-	cmdSuffix = f"_cmd_{cmdNumber}.user.2"
-	cmdDir = os.path.join(characterDir, costumeName)
-
-	# Standard SF6 character CMD layout
-	cmdBaseName = f"{characterName}_{costumeName}_cmd_{cmdNumber}.user.2"
-	cmdPath = os.path.join(cmdDir, cmdBaseName)
-
-	if os.path.isfile(cmdPath):
-		return cmdPath
-
-	# Allow alternative filenames, remain inside selected costume
-	try:
-		matches = sorted(entry.path for entry in os.scandir(cmdDir) if entry.is_file() and entry.name.lower().endswith(cmdSuffix.lower()))
-	except OSError:
-		matches = []
-
-	if matches:
-		return matches[0]
-
-	return None
-
-def getSF6CMDMaterialMap(cmdPath):
-	materialMap = {}
-
-	if cmdPath == None or not os.path.isfile(cmdPath):
-		return materialMap
-
-	with open(cmdPath, "rb") as file:
-		data = file.read()
-
-	rszBase = data.find(b"RSZ\x00")
-	if data[:4] != b"USR\x00" or rszBase == -1:
-		return materialMap
-
-	u32 = lambda offset: struct.unpack_from("<I", data, offset)[0]
-	u64 = lambda offset: struct.unpack_from("<Q", data, offset)[0]
-	f32 = lambda offset: struct.unpack_from("<f", data, offset)[0]
-
-	instanceCount = u32(rszBase + 0x0C)
-	instanceInfoOffset = rszBase + u64(rszBase + 0x18)
-	dataOffset = rszBase + u64(rszBase + 0x20)
-
-	instanceTypes = [
-		u32(instanceInfoOffset + index * 8)
-		for index in range(instanceCount)
-	]
-
-	colorRecords = {}
-
-	# Scan for the 5 consecutive type instances that make up one customize color entry
-	for offset in range(dataOffset, len(data) - 47, 4):
-		blendRef = u32(offset + 24)
-		roughRef = u32(offset + 28)
-		metalRef = u32(offset + 32)
-		optionRef = u32(offset + 44)
-		colorRef = optionRef + 1
-
-		refs = (blendRef, roughRef, metalRef, optionRef, colorRef)
-		if not all(0 < ref < instanceCount for ref in refs):
-			continue
-		if refs != tuple(range(blendRef, blendRef + 5)):
-			continue
-		if tuple(instanceTypes[ref] for ref in refs) != SF6_CMD_TYPES:
-			continue
-
-		enableFlags = (u32(offset), u32(offset + 8), u32(offset + 16), u32(offset + 36))
-		if not all(flag in (0, 1) for flag in enableFlags):
-			continue
-
-		colorRecords[colorRef] = {
-			"offset": offset,
-			"colorEnabled": enableFlags[3],
-			"color": tuple(data[offset + 40:offset + 44]),
-			"blendRate": (enableFlags[0], f32(offset + 4)),
-			"roughness": (enableFlags[1], f32(offset + 12)),
-			"metalness": (enableFlags[2], f32(offset + 20)),
-		}
-
-	# Then match material names to their color record arrays
-	for lengthOffset in range(dataOffset, len(data) - 12, 4):
-		charCount = u32(lengthOffset)
-		if not 1 < charCount < 256:
-			continue
-
-		nameOffset = lengthOffset + 4
-		stringEnd = nameOffset + charCount * 2
-		arrayOffset = (stringEnd + 3) & ~3
-
-		if arrayOffset + 4 > len(data):
-			continue
-		if data[stringEnd - 2:stringEnd] != b"\x00\x00":
-			continue
-
-		colorCount = u32(arrayOffset)
-
-		if not 1 <= colorCount <= 8:
-			continue
-		if arrayOffset + 4 + colorCount * 4 > len(data):
-			continue
-
-		try:
-			materialName = readUTF16String(data, nameOffset, "SF6 CMD material name")[0]
-		except ValueError:
-			continue
-
-		if not materialName or not all(32 <= ord(char) <= 126 for char in materialName):
-			continue
-
-		colorRefs = [u32(arrayOffset + 4 + index * 4) for index in range(colorCount)]
-		if all(ref in colorRecords for ref in colorRefs):
-			materialMap[materialName] = [colorRecords[ref] for ref in colorRefs]
-
-	if DEBUG_MODE:
-		print(
-			f"[SF6 CMD] Parsed {len(materialMap)} material clusters, "
-			f"{len(colorRecords)} customize colors."
-		)
-
-	return materialMap
-
-def sf6RGBToLinear(value):
-	value = value / 255.0
-	if value <= 0.04045:
-		return value / 12.92
-	return ((value + 0.055) / 1.055) ** 2.4
-
-def applySF6CMDMaterial(materialName, materialMap, propDict, meshPath=None, caseInsensitiveMap=None, meshPathParts=None):
-	colorIndexMap = (0, 1, 2, 3, 4, 5, 6, 7)
-
-	cmdMaterialName = materialName
-	matchType = "exact"
-
-	if cmdMaterialName not in materialMap:
-		caseInsensitiveMaterialMap = caseInsensitiveMap if caseInsensitiveMap is not None else {
-			name.casefold(): name for name in materialMap
-		}
-
-		caseMatchedName = caseInsensitiveMaterialMap.get(
-			materialName.casefold()
-		)
-
-		if caseMatchedName is not None:
-			cmdMaterialName = caseMatchedName
-			matchType = "case-insensitive"
-
-	records = materialMap.get(cmdMaterialName, [])
-
-	# C. Viper's scalp is Head00 slot 4, but its intended tint comes from hair slot 0.
-	#Keep this hardcoded patch isolated so it can be reverted when real data says otherwise.
-	meshPathParts = meshPathParts if meshPathParts is not None else {
-		part.casefold()
-		for part in os.path.normpath(meshPath).split(os.sep)
-	} if meshPath else set()
-	if (
-		"esf030" in meshPathParts
-		and materialName.casefold() == "esf_head00"
-		and len(records) > 4
-	):
-		hairRecords = materialMap.get("esf_hair", [])
-		if hairRecords:
-			records = [record.copy() for record in records]
-			records[4] = records[4].copy()
-			records[4]["color"] = hairRecords[0]["color"]
-			if DEBUG_MODE:
-				print("[SF6 CMD] scalp: esf_Head00 slot 4 <- esf_hair slot 0")
-
-	if records and DEBUG_MODE:
-		print(f"[SF6 CMD] {matchType}: {materialName} -> {cmdMaterialName}")
-	elif any(name.startswith("CustomizeColor_") for name in propDict) and DEBUG_MODE:
-		print(f"[SF6 CMD] no override, using MDF defaults: {materialName}")
-
-	for recordIndex, record in enumerate(records):
-		colorIndex = colorIndexMap[recordIndex]
-		colorProp = f"CustomizeColor_{colorIndex}"
-
-		if colorProp in propDict:
-			r, g, b, a = record["color"]
-			propDict[colorProp].propValue = [
-				sf6RGBToLinear(r),
-				sf6RGBToLinear(g),
-				sf6RGBToLinear(b),
-				a / 255.0,
-			]
-
-		optionProps = (
-			("blendRate", f"CustomizeColor_{colorIndex}_BlendRate"),
-			("roughness", f"CustomizeRoughness_{colorIndex}"),
-			("metalness", f"CustomizeMetal_{colorIndex}"),
-		)
-
-		for recordKey, propName in optionProps:
-			enabled, value = record[recordKey]
-			if enabled and propName in propDict:
-				propDict[propName].propValue = [value]
-
-#Texture types referenced via matInfo["textureNodeDict"] - statically maintained
-#(previously scanned from this file at import time via getUsedTextureNodes).
-#Keep in sync when adding new texture node wiring.
-usedTextureSet = set([
-	"BaseDielectricMap_B","BaseDielectricMap_G","BaseDielectricMap_R",
-	"BaseDielectricMapBase","BaseDielectricMap1","BaseDielectricMap2",
-	"NormalRoughnessMap_B","NormalRoughnessMap_G","NormalRoughnessMap_R",
-	"NormalRoughnessCavityMapBase","NormalRoughnessCavityMap1","NormalRoughnessCavityMap2",
-	"DetailMap","DetailMaskMap","DirtWearMap","HairOverMap","LayerMaskOcclusionMap",
-	"MaskMap","OcclusionCavityTranslucentDetailMap","SecondaryBaseColorMap","SkinMap",
-	"Tex2D_0","Tex_Dirty","Tex_Effect","Tex_Normal","tex_lineMusk","tex_noise",
-	"FrostMask",
-])
-
-#Detail maps that use regular normal maps
-legacyDetailMapGames = set(["RE2","RE2RT","RE3","RE3RT","RE7RT","DMC5","PRAG"])
-
-alphaBlendShaderTypes = set([1,2,3,4,5,8,10,12,13])#Decal,DecalWithMetallic,DecalNRMR,Transparent,Distortion,Water,GUI,GUIMeshTransparent,ExpensiveTransparent
-	
-#MMTRs that use the alpha channel of ATOS or ALBA as a mask and not alpha
-#It might be able to be checked in the flags instead as AlphaMaskUsed, but flags are messed up in SF6 onwards and aren't reliable indicators
-maskAlphaMMTRSet = set([
-	"env_1layer_common_dirt.mmtr",#RE4
-	"env_2layer_common_dirt.mmtr",#RE4
-	"env_3layer_common_dirt.mmtr",#RE4
-	#"env_default.mmtr",#RE4
-	#"character_default.mmtr",#DMC5
-	"record_fur.mmtr",#RE2
-	])
-#Material Load Levels
-albedoTypeSet = set([
-	"ALBD",
-	"ALBDmap",
-	"BackMap",
-	"BaseMap",
-	"BackMap_1",
-	"BaseAlphaMap",
-	"BaseMetalMap",
-	"BaseMetalMapArray",
-	"BaseShiftMap",
-	"BaseAnisoShiftMap",
-	#"BaseDielectricMapBase",
-	"BaseDielectricMap",
-	"BaseDielectricMap1",
-	"BaseDielectricMap2",
-	"BaseDielectricMapArray",
-	"BaseDielectricMapBase",
-	#Vertex Color
-	#"BaseDielectricMap_B",
-	#"BaseDielectricMap_G",
-	#"BaseDielectricMap_R",
-	#"CloudMap",
-	"CloudMap_1",
-	"FaceBaseMap",
-	"Face_BaseDielectricMap",
-	"Fur_DepthColorMap",
-	"Moon_Tex",
-	"Sky_Top_Tex",
-	"RTReflectionBaseMap",
-	"BaseColor",
-	"BaseColorAlphaMap",
-	"BaseColorMap",
-	"BaseColorTexture",
-	"ColorMap",
-	"DetailAlbedoMap",
-	"DetailAlbedoMap2",
-	"FlowMap_ColorMap",
-	"FoamColorMap",
-	"PatternColorMap",
-	"PupilColorMap",
-	"Rec_Mucus_BaseColor",
-	"SecondaryAlbedoMap",
-	"Tex_BaseColor",
-	"WaterColorMap",
-	"WaveColorMap",
-	"UniqueAlbedoOcclusionMap",
-	#"IrisBaseMap"
-	])
-normalTypeSet = set([
-	"Drop_NormalMap",
-	"NRMR_NRRTMap",
-	"NRMR_NRRTmap",
-	"NRMmap",
-	"NRRTMap",
-	"NormalRoughnessMapArray",
-	"NormalRoughnessOcclusionMap",
-	"NormalRoughnessTranslucentMap",
-	"NormalMap",
-	"NormalRoughnessMap",
-	"SnowNormalRoughnessMap",
-	"snowNRMmap",
-	"NormalReflactionMap",
-	#"NormalRoughnessMap_R",
-	"NormalRoughnessCavityMap",
-	#"NormalRoughnessCavityMapBase",
-	"NormalRoughnessTranslucencyMap",
-	"NormalRoughnessAlphaMap",
-	"NormalRoughnessHeightMap",
-	"Tex_Normal",
-	"IrisNormalMap",
-	"NormalOcclusionCavityMap",
-	"NormalOcclusionFilmMap",
-	])
-
-alphaTypeSet = set([
-	"AdditionalAlphaMap",
-	"Alpha",
-	"AlphaMap",
-	"AlphaMaskMap",
-	"AlphaMaskTex",
-	"AlphaTex",
-	])
-occlusionTypeSet = set([
-	"OcclusionMap",
-	])
-
-cmmTypeSet = set([
-	"UserColorchangeMap",
-	"ColormaskMap",
-	"ColorLayer_MaskMap"
-	])
-cmaskTypeSet = set([
-	"CustomizeColor_Mask",
-	"CustomizeColor_Mask2"
-	])
-emissionTypeSet = set([
-	"EmissiveMap"
-	])
-albedoVertexColorTypeSet = set([
-	"BaseDielectricMap_B",
-	"BaseDielectricMap_G",
-	"BaseDielectricMap_R",
-	"MSK3",
-	])
-normalVertexColorTypeSet = set([
-	"NormalRoughnessMap_B",
-	"NormalRoughnessMap_G",
-	"NormalRoughnessMap_R",
-	])
-NRRTTypes = set([
-	"NormalRoughnessCavityMap",
-	#"NormalRoughnessCavityMapBase",
-	"NormalRoughnessOcclusionMap",
-	"NormalRoughnessTranslucencyMap",
-	"NormalRoughnessTranslucentMap",
-	"NormalRoughnessAlphaMap",
-	"NormalRoughnessHeightMap",
-	"NormalOcclusionCavityMap",
-	"NormalOcclusionFilmMap",
-	"NRRTMap",
-	])
-ATOSTypes = set([
-	"AlphaTranslucentOcclusionCavityMap",
-	"AlphaTranslucentOcclusionSSSMap",
-	"ATOCorASOC",
-	"AlphaCavityOcclusionTranslucentMap",
-	])
-NAMTypes = set([
-	"Stitch_NAM",
-	"StitchMap",
-	])
-OCTDTypes = set([
-	"OcclusionCavityTranslucentDetailMap",
-	"OcclusionCavitySSSDetailMap",
-	"OcclusionCavityMaskAnisoMap",
-	])
-SCOTTypes = set([
-	"SSSCavityOcclusionTranslucentMap",
-	])
-MiscMapTypes = set([
-	"SkinMap",
-	"HairOverMap",
-	#MHWILDS Minimap
-	"Tex_Dirty",
-	"tex_noise",
-	"Tex_Effect",
-	"Tex_Normal",
-	"tex_lineMusk",
-	"Tex2D_0",
-	"FakeSpecular",
-	"SecondaryBaseColorMap",
-	#"Detail_ALBD_R",
-	#"Detail_ALBD_G",
-	#"Detail_ALBD_B",
-	#"Detail_ALBD_A",
-	
-	#"Detail_NRRH_R",
-	#"Detail_NRRH_G",
-	#"Detail_NRRH_B",
-	#"Detail_NRRH_A",
-	])
-
-# RE9 leather detail routing is not wired up yet; kept for reference.
-re9LeatherDetailTypeSet = set([
-	"DetailMapArray",
-	"DetailMask_Leather",
-])
-
-sf6DetailMaskTypeSet = set([
-	"Body_DetailBlendMask",
-	"Cloth_DetailMask",
-	"BodyMuscle_Mask",
-	"Face_DetailMapBlendMask",
-])
-
-sf6DetailNormalTypeSet = set([
-	"Body_UniqueDetail_NRRC",
-	"Body_DetailMapA",
-	"Body_DetailMapB",
-	"Body_DetailMapC",
-	"Body_DetailMapD",
-	"Face_DetailMapA",
-	"Face_DetailMapB",
-	"Face_DetailMapC",
-	"Face_DetailMapD",
-	"BodyMuscle_NormalA",
-	"BodyMuscle_NormalB",
-	"BodyMuscle_NormalC",
-	"BodyMuscle_NormalD",
-	"Cloth_DetailMapA",
-	"Cloth_DetailMapB",
-	"Cloth_DetailMapC",
-	"Cloth_DetailMapD",
-	"WrinkledMap",
-])
-
-sf6DetailRouting = {
-	"Cloth_DetailMask": "SF6DETAIL",
-	"Body_DetailBlendMask": "SF6BODYDETAIL",
-	"Face_DetailMapBlendMask": "SF6FACEDETAIL",
-	"BodyMuscle_Mask": "UNKN",
-	"Cloth_DetailMapA": "SF6DETAIL",
-	"Cloth_DetailMapB": "SF6DETAIL",
-	"Cloth_DetailMapC": "SF6DETAIL",
-	"Cloth_DetailMapD": "SF6DETAIL",
-	"Body_UniqueDetail_NRRC": "SF6BODYDETAIL",
-	"Body_DetailMapA": "SF6BODYDETAIL",
-	"Body_DetailMapB": "SF6BODYDETAIL",
-	"Body_DetailMapC": "SF6BODYDETAIL",
-	"Body_DetailMapD": "SF6BODYDETAIL",
-	"Face_DetailMapA": "SF6FACEDETAIL",
-	"Face_DetailMapB": "SF6FACEDETAIL",
-	"Face_DetailMapC": "SF6FACEDETAIL",
-	"Face_DetailMapD": "SF6FACEDETAIL",
-	"BodyMuscle_NormalA": "UNKN",
-	"BodyMuscle_NormalB": "UNKN",
-	"BodyMuscle_NormalC": "UNKN",
-	"BodyMuscle_NormalD": "UNKN",
-	"WrinkledMap": "UNKN",
-}
-
-sf6FurTypeSet = set([
-	"Fur_Map",
-	"Fur_FlowMap",
-])
-
-sf6FacialWrinkleTypeSet = set([
-	"FacialWrinkleMap",
-])
-
-usedTextureSet.update(albedoVertexColorTypeSet)
-usedTextureSet.update(normalVertexColorTypeSet)
-usedTextureSet.update(albedoTypeSet)
-usedTextureSet.update(cmmTypeSet)
-usedTextureSet.update(cmaskTypeSet)
-usedTextureSet.update(emissionTypeSet)
-usedTextureSet.update(normalTypeSet)
-usedTextureSet.update(alphaTypeSet)
-usedTextureSet.update(ATOSTypes)
-usedTextureSet.update(OCTDTypes)
-usedTextureSet.update(SCOTTypes)
-usedTextureSet.update(NAMTypes)
-usedTextureSet.update(MiscMapTypes)
-usedTextureSet.update(occlusionTypeSet)
-usedTextureSet.update(sf6DetailMaskTypeSet)
-usedTextureSet.update(sf6DetailNormalTypeSet)
-usedTextureSet.update(sf6FurTypeSet)
-
-#print(sorted(list(usedTextureSet)))
 baseUVTilingList = set([#Node types that use UV_Tiling property
 	"BaseDielectricMapBase",
 	"NormalRoughnessCavityMapBase",
 ])
 
 
-from ..gen_functions import raiseWarning,wildCardFileSearch
-from ..game_versions import mdfVersionDict, texVersionDict, getTexVersion, getMDFVersionToGameName, TEX_VERSION_UNCONFIRMED_MDF
+
+
 from ..tex.blender_re_tex import loadTex
 from .blender_nodes_re_mdf import addImageNode,addTextureNode,addPropertyNode,dynamicColorMixLayerNodeGroup,getBentNormalNodeGroup,getDualUVMappingNodeGroup,getMHWildsSkinMappingNodeGroup,setDualUVTilingDefault
 from ..ddsconv.directx.texconv import Texconv
 
-ADDON_NAME = __package__.split(".")[0]
-def getChunkPathList(gameName):
-	
-	ADDON_PREFERENCES = bpy.context.preferences.addons[ADDON_NAME].preferences
-	#print(gameName)
-	chunkPathList = [bpy.path.abspath(item.path) for item in ADDON_PREFERENCES.chunkPathList_items if item.gameName == gameName ]
-	#print(chunkPathList)
-	return chunkPathList
-
-def addChunkPath(chunkPath,gameName):
-
-	ADDON_PREFERENCES = bpy.context.preferences.addons[ADDON_NAME].preferences
-	item = ADDON_PREFERENCES.chunkPathList_items.add()
-	item.gameName = gameName
-	item.path = chunkPath
-	print(f"Saved chunk path for {gameName}: {chunkPath}")
-	 
 
 def findMDFPathFromMeshPath(meshPath,gameName = None):
-	#TODO fix this to be less of a mess
-	#Should use regex to do this
-	split = meshPath.split(".mesh")
-	fileRoot = glob.escape(split[0])
-	# Take the version from the last dot of the filename (handles e.g. .mesh_.221108797)
-	meshVersion = os.path.splitext(meshPath)[1]
-	mdfVersion = mdfVersionDict.get(meshVersion,None)
-	if mdfVersion == None:#Allow for importing of mdfs that haven't had support added for them yet
-		raiseWarning(f"Attempting to import unknown mdf version (parsed mesh version: {meshVersion}). Falling back to wildcard file search.")	
-		mdfPath = wildCardFileSearch(f"{fileRoot}.mdf2.*")
-		if mdfPath == None:
-			mdfPath = wildCardFileSearch(f"{fileRoot}_Mat.mdf2.*")
-		if mdfPath == None:
-			mdfPath = wildCardFileSearch(f"{fileRoot}_v00.mdf2.*")
-		if mdfPath == None and fileRoot.endswith("_f"):
-			
-			mdfPath = wildCardFileSearch(f"{fileRoot[:-1] + 'm'}.mdf2.*")#DD2 female armor uses male mdf, so replace _f with _m
-	else:	
-		mdfPath = f"{fileRoot}.mdf2{mdfVersion}"
-		if not os.path.isfile(mdfPath):
-			print(f"Could not find {fname(mdfPath)}.\n Trying alternate mdf names...")
-			mdfPath = f"_{fileRoot}.mdf2{mdfVersion}"
-		if not os.path.isfile(mdfPath):
-			print(f"Could not find {fname(mdfPath)}.\n Trying alternate mdf names...")
-			mdfPath = f"{fileRoot}_Mat.mdf2{mdfVersion}"
-		if not os.path.isfile(mdfPath):
-			print(f"Could not find {fname(mdfPath)}.\n Trying alternate mdf names...")
-			mdfPath = f"{fileRoot}.mdf2_{mdfVersion}"
-		if not os.path.isfile(mdfPath):
-			print(f"Could not find {fname(mdfPath)}.\n Trying alternate mdf names...")
-			mdfPath = f"{fileRoot}.mdf2_o{mdfVersion}"
-		
-		if gameName == "RE9" and not os.path.isfile(mdfPath):
-			mdfPath = f"{fileRoot}_00.mdf2{mdfVersion}"
-			if not os.path.isfile(mdfPath):
-				print(f"Could not find {fname(mdfPath)}.\n Trying alternate mdf names...")
-				mdfPath = f"{fileRoot}_01.mdf2{mdfVersion}"
-			if not os.path.isfile(mdfPath):
-				print(f"Could not find {fname(mdfPath)}.\n Trying alternate mdf names...")
-				mdfPath = f"{fileRoot}_02.mdf2{mdfVersion}"
-		
-		if not os.path.isfile(mdfPath) and fileRoot.endswith("_f"):
-			mdfPath = f"{fileRoot[:-1] + 'm'}.mdf2{mdfVersion}"#DD2 female armor uses male mdf, so replace _f with _m
-		
-		if not os.path.isfile(mdfPath) and os.path.split(fileRoot)[1].startswith("SM_"):
-			split = os.path.split(fileRoot)
-			mdfPath = f"{os.path.join(split[0],split[1][1::])}.mdf2{mdfVersion}"#DR Stage meshes, SM_ to M_
-			
-		if not os.path.isfile(mdfPath) and "wcs" in fileRoot:#SF6 world tour models
-			split = os.path.split(fileRoot)
-			mdfPath = os.path.join(split[0],"00",split[1]+f"_00_v00.mdf2{mdfVersion}")
-		
-		if not os.path.isfile(mdfPath) and meshVersion == ".2102020001" and "sk_" in fileRoot.lower():
-			split = os.path.split(meshPath)
-			rootPath = split[0]
-			fileName = split[1].split(".mesh")[0].lower().replace("sk_","m_")
-			mdfPath = os.path.join(rootPath,"Material",f"{fileName}.mdf2{mdfVersion}")
-		
-		try:
-			if not os.path.isfile(mdfPath) and gameName != None:
-				split = os.path.split(meshPath)
-				rootPath = split[0]
-				fileName = split[1].split(".mesh")[0].lower()
-				if gameName == "MHWILDS":
-					
-					if not os.path.isfile(mdfPath) and fileName.startswith("ch"):
-						dirSplit = re.split("Character",rootPath,1,flags=re.IGNORECASE)
-						
-						if fileName.count("_") == 2 and len(dirSplit) == 2:#Some models use materials from other gender
-							isMale = "_000_" in fileName
-							
-							if isMale:
-								newDir = dirSplit[1].replace("000","001",1)
-								newFileName = fileName.replace("_000_", "_001_")
-							else:
-								newDir = dirSplit[1].replace("001","000",1)
-								newFileName = fileName.replace("_001_", "_000_")
-							mdfPath = os.path.join(dirSplit[0]+"Character"+newDir,f"{newFileName}.mdf2{mdfVersion}")
-					if not os.path.isfile(mdfPath) and fileName.startswith("mesh_") and "ui_mesh" in rootPath and fileName.count("_") == 3:
-						#Minimap textures
-						split = fileName.split("_")
-						stageID = split[1]
-						section = split[3]
-						newDir = os.path.join(os.path.dirname(rootPath),f"{stageID}_a00").replace("ui_mesh","ui_material",1)
-						newFileName = f"mat_{stageID}_{section}.mdf2{mdfVersion}"
-						mdfPath = os.path.join(newDir,newFileName)
-						if not os.path.isfile(mdfPath):
-							newFileName = f"mat_{stageID}_00.mdf2{mdfVersion}"
-							mdfPath = os.path.join(newDir,newFileName)
-		except:
-			pass
-	if mdfPath == None or not os.path.isfile(mdfPath):
-		print(f"Could not find {fname(mdfPath)}.")
-		mdfPath = None
-			
-	return mdfPath
+	isKnownVersion, steps = planMDFPathLookup(meshPath, gameName)
+	if not isKnownVersion:
+		meshVersion = os.path.splitext(meshPath)[1]
+		raiseWarning(f"Attempting to import unknown mdf version (parsed mesh version: {meshVersion}). Falling back to wildcard file search.")
+	prevPath = None
+	for kind, value in steps:
+		if kind == "file_warn" and prevPath is not None:
+			print(f"Could not find {fname(prevPath)}.\n Trying alternate mdf names...")
+		if kind == "glob":
+			mdfPath = wildCardFileSearch(value)
+			if mdfPath != None:
+				return mdfPath
+		else:
+			if os.path.isfile(value):
+				return value
+		prevPath = value
+	print(f"Could not find {fname(meshPath)}.")
+	return None
+
 
 _dirListingCache = {}
 
@@ -751,10 +163,7 @@ def _listTexDir(dirPath):
 
 def getTexPath(baseTexturePath,chunkPathList,mdfVersion,gameName=None):
 	"""Return the texture file of a binding path, or None when no chunk has it."""
-	texVersion = texVersionDict.get(mdfVersion,"")
-	#A game row only speaks for the mdf version it ships (RE Verse shares RE8's row, mdf2.20).
-	if mdfVersion not in TEX_VERSION_UNCONFIRMED_MDF and getMDFVersionToGameName(gameName) == mdfVersion:
-		texVersion = f".{getTexVersion(gameName)}"
+	texVersion = texVersionExtension(mdfVersion, gameName)
 	return findTextureFile(baseTexturePath + TEX_EXTENSION,
 	                       [SearchRoot(chunkPath) for chunkPath in chunkPathList],
 	                       texVersion = texVersion, matchMode = TEX_MATCH_VERSION,
@@ -786,21 +195,38 @@ def connectAlphaProperty(matInfo, nodes, links, nodeTree, propName):
 		matInfo["alphaSocket"] = alphaMultNode.outputs["Value"]
 
 
+def _newDualUVGroup(nodeTree, UVMap1Node, UVMap2Node, location):
+	groupNode = getDualUVMappingNodeGroup(nodeTree)
+	groupNode.location = location
+	nodeTree.links.new(UVMap1Node.outputs["UV"], groupNode.inputs["UV1"])
+	nodeTree.links.new(UVMap2Node.outputs["UV"], groupNode.inputs["UV2"])
+	return groupNode
+
+
+def _linkUVOffset(matInfo, nodeTree, offsetProp, groupNode):
+	if offsetProp in matInfo["mPropDict"]:
+		offsetNode = addPropertyNode(matInfo["mPropDict"][offsetProp], matInfo["currentPropPos"], nodeTree)
+		nodeTree.links.new(offsetNode.outputs[0], groupNode.inputs["OffsetX"])
+		nodeTree.links.new(offsetNode.outputs[1], groupNode.inputs["OffsetY"])
+
+
+def _linkXYToCombineXYZ(nodeTree, propNode, dstSocket, location):
+	combineXYZNode = nodeTree.nodes.new("ShaderNodeCombineXYZ")
+	combineXYZNode.location = location
+	nodeTree.links.new(propNode.outputs[0], combineXYZNode.inputs["X"])
+	nodeTree.links.new(propNode.outputs[1], combineXYZNode.inputs["Y"])
+	nodeTree.links.new(combineXYZNode.outputs["Vector"], dstSocket)
+
+
 def addLayerUVMapping(matInfo, nodeTree, UVMap1Node, UVMap2Node, tilingProp, offsetProp):
 	"""Wire a dual-UV mapping node group driven by a UV_TilingN property
 	(layer 1/2). Returns the group node, or None if tilingProp is absent."""
 	if tilingProp not in matInfo["mPropDict"]:
 		return None
 	tilingNode = addPropertyNode(matInfo["mPropDict"][tilingProp], matInfo["currentPropPos"], nodeTree)
-	groupNode = getDualUVMappingNodeGroup(nodeTree)
-	groupNode.location = tilingNode.location + Vector((-300, 0))
-	nodeTree.links.new(UVMap1Node.outputs["UV"], groupNode.inputs["UV1"])
-	nodeTree.links.new(UVMap2Node.outputs["UV"], groupNode.inputs["UV2"])
+	groupNode = _newDualUVGroup(nodeTree, UVMap1Node, UVMap2Node, tilingNode.location + Vector((-300, 0)))
 	nodeTree.links.new(tilingNode.outputs["Value"], groupNode.inputs["Tiling"])
-	if offsetProp in matInfo["mPropDict"]:
-		offsetNode = addPropertyNode(matInfo["mPropDict"][offsetProp], matInfo["currentPropPos"], nodeTree)
-		nodeTree.links.new(offsetNode.outputs[0], groupNode.inputs["OffsetX"])
-		nodeTree.links.new(offsetNode.outputs[1], groupNode.inputs["OffsetY"])
+	_linkUVOffset(matInfo, nodeTree, offsetProp, groupNode)
 	return groupNode
 
 
@@ -809,21 +235,14 @@ def wireDualUVMapping(matInfo, nodeTree, UVMap1Node, UVMap2Node, textureNode,
 	"""Wire a dual-UV mapping group feeding textureNode's Vector input.
 	Shared by the LayerMaskOcclusionMap / DirtWearMap wirings (previously two
 	hand-rolled copies); optional tiling/offset props drive Tiling/Offset."""
-	groupNode = getDualUVMappingNodeGroup(nodeTree)
-	groupNode.location = textureNode.location + Vector((-300, 0))
-	setDualUVTilingDefault(groupNode)
-	nodeTree.links.new(UVMap1Node.outputs["UV"], groupNode.inputs["UV1"])
-	nodeTree.links.new(UVMap2Node.outputs["UV"], groupNode.inputs["UV2"])
+	groupNode = _newDualUVGroup(nodeTree, UVMap1Node, UVMap2Node, textureNode.location + Vector((-300, 0)))
 	if useSecondaryUVProp in matInfo["mPropDict"]:
 		useUV2Node = addPropertyNode(matInfo["mPropDict"][useSecondaryUVProp], matInfo["currentPropPos"], nodeTree)
 		nodeTree.links.new(useUV2Node.outputs["Value"], groupNode.inputs["UseSecondaryUV"])
 	if tilingProp is not None and tilingProp in matInfo["mPropDict"]:
 		tilingNode = addPropertyNode(matInfo["mPropDict"][tilingProp], matInfo["currentPropPos"], nodeTree)
 		nodeTree.links.new(tilingNode.outputs["Value"], groupNode.inputs["Tiling"])
-	if offsetProp is not None and offsetProp in matInfo["mPropDict"]:
-		offsetNode = addPropertyNode(matInfo["mPropDict"][offsetProp], matInfo["currentPropPos"], nodeTree)
-		nodeTree.links.new(offsetNode.outputs[0], groupNode.inputs["OffsetX"])
-		nodeTree.links.new(offsetNode.outputs[1], groupNode.inputs["OffsetY"])
+	_linkUVOffset(matInfo, nodeTree, offsetProp, groupNode)
 	nodeTree.links.new(groupNode.outputs["Vector"], textureNode.inputs["Vector"])
 	return groupNode
 
@@ -834,14 +253,13 @@ def loadMaterialTextures(mdfMaterial, mdfVersion, gameName, materialName, chunkP
 	#textureNodeInfoList and mutates the loadedImageDict/errorFileSet/texPathCache caches in
 	#place. Returns whether any vertex-color texture was found.
 	hasVertexColor = False
-	#Get paths/convert textures
-	#Detect albedo texture if one isn't found by the type name
 	detectedAlbedo = False
 	for textureEntry in mdfMaterial.textureList:
 		if textureEntry.textureType in albedoTypeSet:
 			detectedAlbedo = True
 			break
-				
+
+	mPropDict = None
 	for textureEntry in mdfMaterial.textureList:
 		textureType = textureEntry.textureType
 		texture = textureEntry.texturePath
@@ -851,120 +269,49 @@ def loadMaterialTextures(mdfMaterial, mdfVersion, gameName, materialName, chunkP
 				autoDetectedAlbedo = True
 				detectedAlbedo = True
 		isUsedTexture = (
-		textureType in usedTextureSet
-		or (gameName == "SF6" and textureType in sf6FacialWrinkleTypeSet)
-				
-	)
+			textureType in usedTextureSet
+			or (gameName == "SF6" and textureType in sf6FacialWrinkleTypeSet)
+		)
 		if gameName == "SF6" and not isUsedTexture and not autoDetectedAlbedo and DEBUG_MODE:
 			print(f"[SF6 MDF] skipped texture binding: material={materialName}, type={textureType}, path={texture}")
-		if loadUnusedTextures or isUsedTexture or autoDetectedAlbedo:
-			baseTexturePath = texture.replace("@","").replace(".tex","").replace('/',os.sep)
-			outputPath = os.path.join(textureCacheDir,baseTexturePath+".png")
-					
-			if baseTexturePath in texPathCache:
-				texPath = texPathCache[baseTexturePath]
-			else:
-				texPath = getTexPath(baseTexturePath,chunkPathList,mdfVersion,gameName)
-				texPathCache[baseTexturePath] = texPath
-			if texPath != None:
-				if texPath not in loadedImageDict:
-					try:
-						if texPath not in errorFileSet:
-							imageList = loadTex(texPath,outputPath,texConv,reloadCachedTextures,useDDS)
-							loadedImageDict[texPath] = imageList
-							#print(imageList)
-					except Exception as err:
-						imageList = [None]
+		if not (loadUnusedTextures or isUsedTexture or autoDetectedAlbedo):
+			continue
+		baseTexturePath = texture.replace("@","").replace(".tex","").replace('/',os.sep)
+		outputPath = os.path.join(textureCacheDir,baseTexturePath+".png")
+
+		if baseTexturePath in texPathCache:
+			texPath = texPathCache[baseTexturePath]
+		else:
+			texPath = getTexPath(baseTexturePath,chunkPathList,mdfVersion,gameName)
+			texPathCache[baseTexturePath] = texPath
+		if texPath != None:
+			if texPath not in loadedImageDict:
+				try:
+					if texPath not in errorFileSet:
+						imageList = loadTex(texPath,outputPath,texConv,reloadCachedTextures,useDDS)
 						loadedImageDict[texPath] = imageList
-						errorFileSet.add(texPath)
-								
-						raiseWarning(f"An error occured while attempting to convert {texPath} - {str(err)}")
-				else:
-					imageList = loadedImageDict[texPath]
+						#print(imageList)
+				except Exception as err:
+					imageList = [None]
+					loadedImageDict[texPath] = imageList
+					errorFileSet.add(texPath)
+
+					raiseWarning(f"An error occured while attempting to convert {texPath} - {str(err)}")
 			else:
-				imageList = [None]  # always define; avoids reusing a stale list from a previous iteration
-				if texture not in errorFileSet:
-					raiseWarning("Could not find texture: " + texture + ", skipping...")
-					errorFileSet.add(texture)
-			#if os.path.exists(outputPath):
-				#Determine what node to create for this texture
-					
-			if textureType in albedoVertexColorTypeSet or textureType in normalVertexColorTypeSet:
-				hasVertexColor = True
-			if textureType in albedoTypeSet:
-				if gameName == "PRAG" and textureType == "UniqueAlbedoOcclusionMap":
-					textureNodeInfoList.append(("PRAGHAIR", textureType, imageList, outputPath))
-				elif textureType in ("BaseDielectricMap", "BaseDielectricMap1", "BaseDielectricMap2", "BaseDielectricMapArray", "BaseDielectricMapBase", "SecondaryAlbedoMap"):
-					textureNodeInfoList.append(("ALBD",textureType,imageList,outputPath))
-				elif textureType == "BaseMetalMap" or textureType == "BaseMetalMapArray":
-					textureNodeInfoList.append(("ALBM",textureType,imageList,outputPath))
-				elif gameName == "RE9" and textureType == "SecondaryBaseColorMap":
-					useSecondaryProp = mdfMaterial.getPropertyDict().get("UseSecondaryBaseColorMap")
-					if useSecondaryProp is not None and useSecondaryProp.propValue[0] <= 0.0:
-						textureNodeInfoList.append(("UNKN", textureType, imageList, outputPath))
-					else:
-						textureNodeInfoList.append(("ALB", textureType, imageList, outputPath))
-				elif textureType == "DetailAlbedoMap":
-					useDetailAlbedoProperty = mdfMaterial.getPropertyDict().get("Use_DetailAlbedoMap")
-					if useDetailAlbedoProperty is not None and useDetailAlbedoProperty.propValue[0] == 0.0:
-						textureNodeInfoList.append(("UNKN", textureType, imageList, outputPath))
-					else:
-						textureNodeInfoList.append(("ALBA", textureType, imageList, outputPath))
-				elif textureType in ("BaseAlphaMap", "BaseColorAlphaMap", "PupilColorMap", "Tex_BaseColor"):
-					textureNodeInfoList.append(("ALBA", textureType, imageList, outputPath))
-				else:
-					textureNodeInfoList.append(("ALB",textureType,imageList,outputPath))
-				detectedAlbedo = True
-			elif textureType in normalTypeSet:
-				if textureType == "NormalRoughnessMap":
-					textureNodeInfoList.append(("NRMR",textureType,imageList,outputPath))
-				elif textureType in NRRTTypes:
-					textureNodeInfoList.append(("NRRT",textureType,imageList,outputPath))
-				elif textureType == "NRMR_NRRTMap":
-							
-					if "_nrrt" in baseTexturePath.lower():
-						textureNodeInfoList.append(("NRRT",textureType,imageList,outputPath))
-					else:
-						textureNodeInfoList.append(("NRMR",textureType,imageList,outputPath))
-				elif textureType == "NormalMap":
-					textureNodeInfoList.append(("NRM",textureType,imageList,outputPath))
-				else:
-					textureNodeInfoList.append(("NRMR",textureType,imageList,outputPath))
-			elif textureType in alphaTypeSet:
-				textureNodeInfoList.append(("ALP",textureType,imageList,outputPath))
-			elif textureType in occlusionTypeSet:
-				textureNodeInfoList.append(("UNKN", textureType, imageList, outputPath))
-			elif textureType in cmmTypeSet:
-				textureNodeInfoList.append(("CMM",textureType,imageList,outputPath))
-			elif textureType in cmaskTypeSet:
-				textureNodeInfoList.append(("CMASK",textureType,imageList,outputPath))
-			elif textureType in emissionTypeSet:
-				textureNodeInfoList.append(("EMI",textureType,imageList,outputPath))
-			elif textureType in NAMTypes:
-				textureNodeInfoList.append(("NAM",textureType,imageList,outputPath))
-			elif textureType in ATOSTypes:
-				textureNodeInfoList.append(("ATOS",textureType,imageList,outputPath))
-					
-			elif textureType in OCTDTypes:
-				textureNodeInfoList.append(("OCTD",textureType,imageList,outputPath))
-			elif textureType in SCOTTypes:
-				textureNodeInfoList.append(("SCOT",textureType,imageList,outputPath))
-			elif gameName == "SF6" and textureType in sf6FacialWrinkleTypeSet:
-				textureNodeInfoList.append(("SF6WRINKLE", textureType, imageList, outputPath))
-			elif gameName == "SF6" and textureType in sf6DetailRouting:
-				#sf6DetailMaskTypeSet + sf6DetailNormalTypeSet are exactly this dict's
-				#keys, and its values are the node types (UNKN included) itself
-				textureNodeInfoList.append((sf6DetailRouting[textureType], textureType, imageList, outputPath))
-			elif gameName == "SF6" and textureType in sf6FurTypeSet:
-				textureNodeInfoList.append(("SF6FUR", textureType, imageList, outputPath))
-			elif autoDetectedAlbedo:
-				textureNodeInfoList.append(("ALB",textureType,imageList,outputPath))
-					
-			elif textureType == "MaskMap" and gameName == "ONI2" and "srm_msk3" in baseTexturePath.lower():
-				textureNodeInfoList.append(("SRM",textureType,imageList,outputPath))
-			else:
-				textureNodeInfoList.append(("UNKN",textureType,imageList,outputPath))
-				# print(os.path.join(chunkPath, nativesRoot, baseTexturePath + ".tex" + textureVersion))
+				imageList = loadedImageDict[texPath]
+		else:
+			imageList = [None]  # always define; avoids reusing a stale list from a previous iteration
+			if texture not in errorFileSet:
+				raiseWarning("Could not find texture: " + texture + ", skipping...")
+				errorFileSet.add(texture)
+		if textureType in albedoVertexColorTypeSet or textureType in normalVertexColorTypeSet:
+			hasVertexColor = True
+		if mPropDict is None and (textureType == "DetailAlbedoMap" or (gameName == "RE9" and textureType == "SecondaryBaseColorMap")):
+			mPropDict = mdfMaterial.getPropertyDict()
+		nodeType = textureNodeType(textureType, baseTexturePath, gameName, mPropDict, autoDetectedAlbedo)
+		textureNodeInfoList.append((nodeType, textureType, imageList, outputPath))
+		if textureType in albedoTypeSet:
+			detectedAlbedo = True
 	return hasVertexColor
 
 
@@ -1098,6 +445,7 @@ def setupMaterialNodeTree(blenderMaterial, mdfMaterial, gameName, materialName, 
 	except Exception as err:
 		raiseWarning(f"Material Importing Failed ({str(materialName)}). Error During Texture Node Assignment.\nIf you're on the latest version of RE Mesh Editor, please report this error.")
 		traceback.print_exception(type(err), err, err.__traceback__)
+		textureNodeError = True
 	#Stash the shared node-tree objects on matInfo so applyGameSpecificNodes can alias them.
 	matInfo["nodes"] = nodes
 	matInfo["links"] = links
@@ -1153,7 +501,7 @@ def linkPropertyToBSDF(matInfo, nodeTree, nodeBSDF, propName, socketName, output
 	nodeTree.links.new(propNode.outputs[outputName], nodeBSDF.inputs[socketName])
 
 
-def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProps, arrangeNodes):
+def applyGameSpecificNodes(matInfo, hasVertexColor, loadUnusedProps, arrangeNodes):
 	#Game/shader specific node wiring for one material: a linear sequence of independently
 	#gated feature blocks communicating through matInfo and the node tree. The frame names
 	#the blocks were written against are re-aliased from matInfo up front.
@@ -1236,23 +584,13 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 	if "UV_Tiling" in matInfo["mPropDict"]:
 		uvTilingNode = addPropertyNode(matInfo["mPropDict"]["UV_Tiling"], matInfo["currentPropPos"], nodeTree)
 					
-		uvMappingGroupNode = getDualUVMappingNodeGroup(nodeTree)
-		uvMappingGroupNode.location = uvTilingNode.location + Vector((300,0))
-		nodeTree.links.new(UVMap1Node.outputs["UV"],uvMappingGroupNode.inputs["UV1"])
-		nodeTree.links.new(UVMap2Node.outputs["UV"],uvMappingGroupNode.inputs["UV2"])
+		uvMappingGroupNode = _newDualUVGroup(nodeTree, UVMap1Node, UVMap2Node, uvTilingNode.location + Vector((300,0)))
 					
 		if "Value" in uvTilingNode.outputs:
 			nodeTree.links.new(uvTilingNode.outputs["Value"],uvMappingGroupNode.inputs["Tiling"])
 		else:#Vec4
-			tilingScaleXYZNode = nodes.new("ShaderNodeCombineXYZ")
-			tilingScaleXYZNode.location = uvTilingNode.location + Vector((600,0))
-			links.new(uvTilingNode.outputs[0],tilingScaleXYZNode.inputs["X"])
-			links.new(uvTilingNode.outputs[1],tilingScaleXYZNode.inputs["Y"])
-			links.new(tilingScaleXYZNode.outputs["Vector"],uvMappingGroupNode.inputs["Tiling"])
-		if "UV_Tiling_Offset" in matInfo["mPropDict"]:
-			uvTilingLocationNode = addPropertyNode(matInfo["mPropDict"]["UV_Tiling_Offset"], matInfo["currentPropPos"], nodeTree)
-			nodeTree.links.new(uvTilingLocationNode.outputs[0],uvMappingGroupNode.inputs["OffsetX"])
-			nodeTree.links.new(uvTilingLocationNode.outputs[1],uvMappingGroupNode.inputs["OffsetY"])
+			_linkXYToCombineXYZ(nodeTree, uvTilingNode, uvMappingGroupNode.inputs["Tiling"], uvTilingNode.location + Vector((600,0)))
+		_linkUVOffset(matInfo, nodeTree, "UV_Tiling_Offset", uvMappingGroupNode)
 					
 					
 		for textureType in baseUVTilingList:
@@ -1448,11 +786,7 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 		links.new(detailMappingNode.outputs["Vector"],detailMapNode.inputs["Vector"])
 		if "DetailMap_Tiling_Offset" in matInfo["mPropDict"]:
 			tilingScaleNode = addPropertyNode(matInfo["mPropDict"]["DetailMap_Tiling_Offset"], matInfo["currentPropPos"], nodeTree)
-			tilingScaleXYZNode = nodes.new("ShaderNodeCombineXYZ")
-			tilingScaleXYZNode.location = (tilingScaleNode.location[0] + 300,tilingScaleNode.location[1])
-			links.new(tilingScaleNode.outputs[0],tilingScaleXYZNode.inputs["X"])
-			links.new(tilingScaleNode.outputs[1],tilingScaleXYZNode.inputs["Y"])
-			links.new(tilingScaleXYZNode.outputs["Vector"],detailMappingNode.inputs["Scale"])
+			_linkXYToCombineXYZ(nodeTree, tilingScaleNode, detailMappingNode.inputs["Scale"], (tilingScaleNode.location[0] + 300, tilingScaleNode.location[1]))
 		elif "Detail_UVScale" in matInfo["mPropDict"]:
 			tilingScaleNode = addPropertyNode(matInfo["mPropDict"]["Detail_UVScale"], matInfo["currentPropPos"], nodeTree)
 			tilingScaleMultNode = addMathNode(nodes, "MULTIPLY", location = (tilingScaleNode.location[0] + 300,tilingScaleNode.location[1]))
@@ -1490,11 +824,8 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 			links.new(multiplyNormalBlendNode.outputs["Value"],normalInfluenceNode.inputs[0])
 			multiplyNormalBlendNode.inputs[1].default_value = 1.0
 			normalInfluenceNode.inputs[1].default_value = 1.0
-			if "Detail_NormalBlend" in matInfo["mPropDict"]:
-				detailNormalBlendNode = addPropertyNode(matInfo["mPropDict"]["Detail_NormalBlend"], matInfo["currentPropPos"], nodeTree)
-				links.new(detailNormalBlendNode.outputs["Value"],multiplyNormalBlendNode.inputs[1])
-			elif "Detail_Normal_Intensity" in matInfo["mPropDict"]:
-				detailNormalBlendNode = addPropertyNode(matInfo["mPropDict"]["Detail_Normal_Intensity"], matInfo["currentPropPos"], nodeTree)
+			detailNormalBlendNode = addPropertyNodeFallback(matInfo, ["Detail_NormalBlend", "Detail_Normal_Intensity"], nodeTree)
+			if detailNormalBlendNode != None:
 				links.new(detailNormalBlendNode.outputs["Value"],multiplyNormalBlendNode.inputs[1])
 			currentPos[0]+= 300
 						
@@ -1562,12 +893,8 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 				matInfo["alphaSocket"] = nodes["FakeSpecular"].outputs["Color"]
 
 			matInfo["isAlphaBlend"] = True
-		if "TearColor" in matInfo["mPropDict"]:  
-			baseColorNode = addPropertyNode(matInfo["mPropDict"]["TearColor"], matInfo["currentPropPos"], nodeTree)
-			matInfo["albedoNodeLayerGroup"].addMixLayer(baseColorNode.outputs["Color"],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 1.0)
-						
-		elif "Eyelash_Color" in matInfo["mPropDict"]:  
-			baseColorNode = addPropertyNode(matInfo["mPropDict"]["Eyelash_Color"], matInfo["currentPropPos"], nodeTree)
+		baseColorNode = addPropertyNodeFallback(matInfo, ["TearColor", "Eyelash_Color"], nodeTree)
+		if baseColorNode is not None:
 			matInfo["albedoNodeLayerGroup"].addMixLayer(baseColorNode.outputs["Color"],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 1.0)
 					
 		if "TearRoughness" in matInfo["mPropDict"]:  
@@ -1596,12 +923,12 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 		if "lens" in matInfo["blenderMaterial"].name.lower():
 			matInfo["isAlphaBlend"] = True
 						
-	if "Alpha" in matInfo["mPropDict"] and "StitchMap" not in matInfo["textureNodeDict"]:  
-		connectAlphaProperty(matInfo, nodes, links, nodeTree, "Alpha")
-	elif "AlphaIntensity" in matInfo["mPropDict"]:  
-		connectAlphaProperty(matInfo, nodes, links, nodeTree, "AlphaIntensity")
-	elif "Transparent" in matInfo["mPropDict"]:  
-		connectAlphaProperty(matInfo, nodes, links, nodeTree, "Transparent")
+	for alphaPropName in ("Alpha", "AlphaIntensity", "Transparent"):
+		if alphaPropName == "Alpha" and "StitchMap" in matInfo["textureNodeDict"]:
+			continue
+		if alphaPropName in matInfo["mPropDict"]:
+			connectAlphaProperty(matInfo, nodes, links, nodeTree, alphaPropName)
+			break
 			
 				
 	# MH WILDS FIXES
@@ -1632,21 +959,14 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 					matInfo["albedoNodeLayerGroup"].addMixLayer(currentMaskSepNode.outputs["Green"],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 0.3)
 					matInfo["roughnessNodeLayerGroup"].addMixLayer(currentMaskNode.outputs["Alpha"],factorOutSocket = None,mixType = "MIX",mixFactor = 1.0)
 
-					if "tex_noise" in matInfo["textureNodeDict"]:
-						currentMaskNode = matInfo["textureNodeDict"]["tex_noise"]
-						currentPos = [currentMaskNode.location[0]-300,currentMaskNode.location[1]]
-									
-						addMaskMappingNode(matInfo, nodeTree, UVMap1Node, currentMaskNode, currentPos, (10.0,10.0,1.0))
-						matInfo["albedoNodeLayerGroup"].addMixLayer(currentMaskNode.outputs["Color"],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 0.3)
-								
-					if "Tex_Normal" in matInfo["textureNodeDict"]:
-						currentMaskNode = matInfo["textureNodeDict"]["Tex_Normal"]
-						currentPos = [currentMaskNode.location[0]-300,currentMaskNode.location[1]]
-									
-						addMaskMappingNode(matInfo, nodeTree, UVMap1Node, currentMaskNode, currentPos, (10.0,10.0,1.0))
-						matInfo["albedoNodeLayerGroup"].addMixLayer(currentMaskNode.outputs["Alpha"],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 0.3)
-									
-					if blenderMaterial.name.startswith("mainOther00"):#Shallow Water Material
+					for noiseTexName, noiseSocketName in (("tex_noise", "Color"), ("Tex_Normal", "Alpha")):
+						if noiseTexName in matInfo["textureNodeDict"]:
+							currentMaskNode = matInfo["textureNodeDict"][noiseTexName]
+							currentPos = [currentMaskNode.location[0]-300,currentMaskNode.location[1]]
+							addMaskMappingNode(matInfo, nodeTree, UVMap1Node, currentMaskNode, currentPos, (10.0,10.0,1.0))
+							matInfo["albedoNodeLayerGroup"].addMixLayer(currentMaskNode.outputs[noiseSocketName],factorOutSocket = None,mixType = "MULTIPLY",mixFactor = 0.3)
+
+					if blenderMaterial.name.startswith("mainOther00") and "Tex_Effect" in matInfo["textureNodeDict"]:#Shallow Water Material
 						currentMaskNode = matInfo["textureNodeDict"]["Tex_Effect"]
 						currentPos = [currentMaskNode.location[0]-300,currentMaskNode.location[1]]
 									
@@ -1750,11 +1070,9 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 			if "Anisotropic Rotation" in nodeBSDF.inputs:
 				links.new(shiftNode.outputs["Alpha"], nodeBSDF.inputs["Anisotropic Rotation"])
 						
-			if ("SpecularIntensity" in matInfo["mPropDict"] and "Specular IOR Level" in nodeBSDF.inputs):
-				linkPropertyToBSDF(matInfo, nodeTree, nodeBSDF, "SpecularIntensity", "Specular IOR Level")
-						
-			if ("SpecularIntensity" in matInfo["mPropDict"] and "Coat Weight" in nodeBSDF.inputs):
-				linkPropertyToBSDF(matInfo, nodeTree, nodeBSDF, "SpecularIntensity", "Coat Weight")
+			for specSocketName in ("Specular IOR Level", "Coat Weight"):
+				if "SpecularIntensity" in matInfo["mPropDict"] and specSocketName in nodeBSDF.inputs:
+					linkPropertyToBSDF(matInfo, nodeTree, nodeBSDF, "SpecularIntensity", specSocketName)
 
 		else:
 			fresnelNode = nodes.new("ShaderNodeFresnel")
@@ -1880,7 +1198,7 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 		if "Nuki" in matInfo["mPropDict"]:#I wish capcom didn't use 1000 different names for the same thing
 			#clippingThresholdNode = addPropertyNode(matInfo["mPropDict"]["Nuki"], matInfo["currentPropPos"], nodeTree)
 			nukiNode = addPropertyNode(matInfo["mPropDict"]["Nuki"], matInfo["currentPropPos"], nodeTree)
-			if "UseNuki_Dissolve" in matInfo["mPropDict"]:
+			if "UseNuki_Dissolve" in matInfo["mPropDict"] and "Nuki_Dissolve" in matInfo["mPropDict"]:
 				useNukiNode = addPropertyNode(matInfo["mPropDict"]["UseNuki_Dissolve"], matInfo["currentPropPos"], nodeTree)
 				dissolveNode = addPropertyNode(matInfo["mPropDict"]["Nuki_Dissolve"], matInfo["currentPropPos"], nodeTree)
 							
@@ -2104,8 +1422,9 @@ def applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProp
 
 
 def importMDF(mdfFile,meshMaterialDict,loadUnusedTextures,loadUnusedProps,useBackfaceCulling,reloadCachedTextures,chunkPath = "",gameName = None,arrangeNodes = False,meshPath=None,sf6CmdIndex=0,sf6CostumeIndex=1):
-	TEXTURE_CACHE_DIR = bpy.context.preferences.addons[ADDON_NAME].preferences.textureCachePath
-	USE_DDS = bpy.context.preferences.addons[ADDON_NAME].preferences.useDDS == True
+	preferences = getAddonPreferences()
+	TEXTURE_CACHE_DIR = preferences.textureCachePath
+	USE_DDS = preferences.useDDS == True
 	
 	inErrorState = False
 	loadedImageDict = dict()
@@ -2113,7 +1432,7 @@ def importMDF(mdfFile,meshMaterialDict,loadUnusedTextures,loadUnusedProps,useBac
 	texPathCache = dict()  # baseTexturePath -> resolved tex path; avoids re-globbing shared textures
 	mdfVersion = mdfFile.fileVersion
 	if gameName == None:
-		gameName = getMDFVersionToGameName(mdfVersion)
+		gameName = gameNameForMDFVersion(mdfVersion)
 	mdfMaterialDict = mdfFile.getMaterialDict()
 	#if not os.path.isdir(chunkPath):
 		#raiseWarning("Natives path not found, can't import textures")
@@ -2142,8 +1461,8 @@ def importMDF(mdfFile,meshMaterialDict,loadUnusedTextures,loadUnusedProps,useBac
 
 	chunkPathList = [chunkPath]
 	chunkPathList.extend(getChunkPathList(gameName))
-	if bpy.context.preferences.addons[ADDON_NAME].preferences.saveChunkPaths == True:
-		if ("re_chunk_000" in chunkPath or "re_dlc_stm" in chunkPath) and not (len(chunkPathList) > 1 and chunkPath in chunkPathList[1::]) and gameName != -1:	 
+	if preferences.saveChunkPaths == True:
+		if shouldSaveChunkPath(chunkPath, chunkPathList, gameName):
 			addChunkPath(chunkPath,gameName)
 	#print(chunkPathList)
 	texConv = Texconv()
@@ -2172,7 +1491,7 @@ def importMDF(mdfFile,meshMaterialDict,loadUnusedTextures,loadUnusedProps,useBac
 			#without aborting the remaining materials (accumulated into inErrorState).
 			matInfo, textureNodeError = setupMaterialNodeTree(blenderMaterial, mdfMaterial, gameName, materialName, meshPath, textureNodeInfoList, useBackfaceCulling, arrangeNodes, sf6CMDMaterialMapList, cmdCaseInsensitiveMapList, cmdMeshPathParts)
 			try:#Detect nodes for game specific setups
-				applyGameSpecificNodes(matInfo, materialName, hasVertexColor, loadUnusedProps, arrangeNodes)
+				applyGameSpecificNodes(matInfo, hasVertexColor, loadUnusedProps, arrangeNodes)
 			except Exception as err:
 				raiseWarning(f"Material Importing Failed ({str(materialName)}). Error During Node Detection. \nIf you're on the latest version of RE Mesh Editor, please report this error.")
 				traceback.print_exception(type(err), err, err.__traceback__)

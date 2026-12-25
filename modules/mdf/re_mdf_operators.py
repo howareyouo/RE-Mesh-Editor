@@ -12,7 +12,7 @@ from ..mesh.material_name import replaceMaterialNameText
 from .blender_re_mdf import reindexMaterials,createMDFCollection,buildMDF,iterMDFMaterialObjects
 from .blender_re_mesh_mdf import importMDF
 from .re_mdf_presets import saveAsPreset,readPresetJSON
-from ..tex.tex_paths import getTextureFileBaseName, normalizeTexturePath
+from ..tex.tex_paths import getTextureFileBaseName, normalizeTexturePath, planTextureBindingReplacements
 from .blender_re_mdf_texture_files import (getMDFSourceFolder, getTextureRenameWarning,
                                            isAutoRenameTextureFilesEnabled, iterAllTextureBindings,
                                            setTextureBindingPath, syncTextureFileFromBindingPath,
@@ -184,31 +184,26 @@ class WM_OT_SavePreset(Operator):
 	def invoke(self,context,event):
 		return context.window_manager.invoke_props_dialog(self)
 	
+def _iterFindReplaceBindings(context):
+	frp = context.window_manager.re_mdf_findreplace
+	if frp.replaceAllMaterials:
+		yield from iterAllTextureBindings()
+	elif context.active_object and context.active_object.get("~TYPE") == MDF_MATERIAL_TYPE:
+		yield from context.active_object.re_mdf_material.textureBindingList_items
+
 def update_findReplaceCount(self, context):
 	frp = context.window_manager.re_mdf_findreplace
-	replaceCount = 0
-	findValues = [item.findValue for item in frp.findReplaceList if item.findValue]
-	if not findValues:
-		frp.instanceCount = 0
+	if frp is None:
 		return
-	if frp.replaceAllMaterials:
-		for obj in bpy.data.objects:
-			if obj.get("~TYPE") == MDF_MATERIAL_TYPE:
-				mat = obj.re_mdf_material
-				for entry in mat.textureBindingList_items:
-					for fv in findValues:
-						replaceCount += entry.path.count(fv)
-	else:
-		if context.active_object and context.active_object.get("~TYPE") == MDF_MATERIAL_TYPE:
-			material = context.active_object.re_mdf_material
-			for entry in material.textureBindingList_items:
-				for fv in findValues:
-					replaceCount += entry.path.count(fv)
+	bindingList = list(_iterFindReplaceBindings(context))
+	_, replaceCount, _ = planTextureBindingReplacements(
+		[entry.path for entry in bindingList],
+		[(item.findValue, item.replaceValue) for item in frp.findReplaceList])
 	frp.instanceCount = replaceCount
 
 class FindReplaceItem(PropertyGroup):
 	findValue : StringProperty(name = "Find",update = update_findReplaceCount)
-	replaceValue : StringProperty(name = "Replace With")
+	replaceValue : StringProperty(name = "Replace With",update = update_findReplaceCount)
 
 class FindReplacePropertyGroup(PropertyGroup):
 	findReplaceList : CollectionProperty(type = FindReplaceItem)
@@ -226,26 +221,17 @@ class WM_OT_FindReplaceTextureBindings(Operator):
 		return context.active_object is not None
 	
 	def execute(self, context):
-		replaceCount = 0
-		frp = bpy.context.window_manager.re_mdf_findreplace
+		frp = context.window_manager.re_mdf_findreplace
 		frl = frp.findReplaceList
 		findReplacePairs = [(item.findValue, item.replaceValue) for item in frl if item.findValue]
 		if not findReplacePairs:
 			return {'CANCELLED'}
-		if frp.replaceAllMaterials:
-			bindingList = list(iterAllTextureBindings())
-		elif context.active_object and context.active_object.get("~TYPE") == MDF_MATERIAL_TYPE:
-			bindingList = list(context.active_object.re_mdf_material.textureBindingList_items)
-		else:
+		if not frp.replaceAllMaterials and not (context.active_object and context.active_object.get("~TYPE") == MDF_MATERIAL_TYPE):
 			return {'CANCELLED'}
-		pathPlanList = []
-		for entry in bindingList:
-			newPath = entry.path
-			for findVal, replaceVal in findReplacePairs:
-				replaceCount += newPath.count(findVal)
-				newPath = newPath.replace(findVal, replaceVal)
-			if newPath != entry.path:
-				pathPlanList.append((entry, entry.path, newPath))
+		bindingList = list(_iterFindReplaceBindings(context))
+		newPaths, replaceCount, changedIndices = planTextureBindingReplacements(
+			[entry.path for entry in bindingList], findReplacePairs)
+		pathPlanList = [(bindingList[i], bindingList[i].path, newPaths[i]) for i in changedIndices]
 		#Every path is written first, with the file sync held off: the sync renames the
 		#files of a changed binding and rewrites the bindings that share them, which
 		#would feed the pass its own results if it ran while paths were being computed.
@@ -289,7 +275,8 @@ class WM_OT_FindReplaceTextureBindings(Operator):
 			if i == 0:
 				split.operator(WM_OT_FindReplaceAddItem.bl_idname,text="",icon='ADD')
 			else:
-				split.operator(WM_OT_FindReplaceRemoveItem.bl_idname,text="",icon='TRASH')
+				op = split.operator(WM_OT_FindReplaceRemoveItem.bl_idname,text="",icon='TRASH')
+				op.index = i
 			layout.separator()
 	
 	def invoke(self,context,event):
@@ -306,6 +293,7 @@ class WM_OT_FindReplaceAddItem(Operator):
 	def execute(self, context):
 		frl = context.window_manager.re_mdf_findreplace.findReplaceList
 		frl.add()
+		update_findReplaceCount(self, context)
 		return {'FINISHED'}
 
 class WM_OT_FindReplaceRemoveItem(Operator):
@@ -313,10 +301,13 @@ class WM_OT_FindReplaceRemoveItem(Operator):
 	bl_idname = "re_mdf.find_replace_remove_item"
 	bl_description = "Remove entry"
 	bl_options = {'UNDO'}
+	index : IntProperty(default = -1, options = {'HIDDEN'})
 	def execute(self, context):
 		frl = context.window_manager.re_mdf_findreplace.findReplaceList
 		if len(frl) > 0:
-			frl.remove(len(frl)-1)
+			removeIndex = self.index if 0 <= self.index < len(frl) else len(frl) - 1
+			frl.remove(removeIndex)
+		update_findReplaceCount(self, context)
 		return {'FINISHED'}
 
 class WM_OT_NullifyTextureBindings(Operator):
@@ -338,6 +329,7 @@ class WM_OT_NullifyTextureBindings(Operator):
 				print(f"Loaded {jsonPath}")
 		except Exception as err:
 			print(f"Failed to load {jsonPath} - {err}")
+			return {'CANCELLED'}
 		replaceCount = 0
 		#The null paths are written on purpose: nothing has to move on disk, so the
 		#binding update callback must not rename texture files here.
@@ -351,15 +343,18 @@ class WM_OT_NullifyTextureBindings(Operator):
 						print(f"Game name not found on {material.materialName} falling back to active game")
 						gameName = bpy.context.scene.re_mdf_toolpanel.activeGame
 					for entry in material.textureBindingList_items:
-						if entry.textureType in texTypeDict:
-							if gameName in texTypeDict[entry.textureType]:
-								setTextureBindingPath(entry, texTypeDict[entry.textureType][gameName])
-								replaceCount += 1
-							elif "generic" in texTypeDict[entry.textureType]:
-								setTextureBindingPath(entry, texTypeDict[entry.textureType]["generic"])
-								replaceCount += 1
-							else:
-								print(f"Unknown texture type {entry.textureType} on {material.materialName}, skipping.")
+						perType = texTypeDict.get(entry.textureType)
+						if perType is None:
+							continue
+						if gameName in perType:
+							nullPath = perType[gameName]
+						elif "generic" in perType:
+							nullPath = perType["generic"]
+						else:
+							print(f"Unknown texture type {entry.textureType} on {material.materialName}, skipping.")
+							continue
+						setTextureBindingPath(entry, nullPath)
+						replaceCount += 1
 		if replaceCount > 0:
 			self.report({"INFO"},f"Replaced {replaceCount} texture bindings.")
 			return {'FINISHED'}

@@ -9,7 +9,8 @@ sys.path.insert(0, ADDON_ROOT)
 
 from modules.tex.tex_paths import (SearchRoot, TEX_MATCH_BASE, TEX_MATCH_VERSION, findTextureFile,
                                    findTextureFiles, getStreamingTexturePath, getTextureFileBaseName,
-                                   normalizeTexturePath, replaceTextureFileBaseName)
+                                   normalizeTexturePath, planTextureBindingReplacements,
+                                   replaceTextureFileBaseName)
 
 
 def touch(rootPath, relPath):
@@ -182,6 +183,22 @@ def testPathHelpers():
     print("TEST 19 PASSED: the streaming path mirrors the texture path under the natives folder")
 
 
+def testReplacementPlanner():
+    paths = ["a/foo_alb.tex", "a/foo_alb.tex", "unchanged.tex"]
+    newPaths, count, changed = planTextureBindingReplacements(
+        paths, [("foo", "bar"), ("bar_alb", "bar_albedo"), ("", "ignored")])
+    assert newPaths == ["a/bar_albedo.tex", "a/bar_albedo.tex", "unchanged.tex"], newPaths
+    assert count == 4, count
+    assert changed == [0, 1], changed
+
+    newPaths, count, changed = planTextureBindingReplacements(["aaa"], [("a", "aa")])
+    assert newPaths == ["aaaaaa"] and count == 3 and changed == [0]
+
+    newPaths, count, changed = planTextureBindingReplacements(["a.tex"], [("", "x"), ("z", "y")])
+    assert newPaths == ["a.tex"] and count == 0 and changed == []
+    print("TEST 20 PASSED: sequential texture replacement planner matches execution rules")
+
+
 def main():
     tempDir = tempfile.mkdtemp(prefix = "re_tex_paths_")
     try:
@@ -189,6 +206,7 @@ def main():
         testBaseNameFiles(chunkDir, modDir)
         testVersionFiles(chunkDir)
         testPathHelpers()
+        testReplacementPlanner()
     finally:
         shutil.rmtree(tempDir, ignore_errors = True)
     print("\nALL TEX PATH TESTS PASSED")

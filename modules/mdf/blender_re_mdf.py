@@ -6,7 +6,7 @@ from ..blender_utils import (showMessageBox, showErrorMessageBox, createRECollec
 	MDF_MATERIAL_TYPE, MDF_COLLECTION_TYPE, sourceMDFVersion,
 	)
 from ..gen_functions import textColors,raiseWarning,getAdjacentFileVersion,parseFileVersion,ENABLE_EXPORT_WARNINGS
-from ..game_versions import gameNameMDFVersionDict, getMDFVersionToGameName
+from ..game_versions import gameNameForMDFVersion, mdfVersionForGame
 from ..naming import normalizeREMaterialName,getREMeshMaterialName,formatREMaterialObjectName
 from ..tex.tex_paths import normalizeTexturePath
 from .file_re_mdf import readMDF,writeMDF,MDFFile,Material,TextureBinding,Property,MMTRSData,GPBFEntry
@@ -151,8 +151,8 @@ def importMDFFile(filePath,parentCollection = None,mdfFile = None):
 		gameName = -1
 		mdfVersion = 45
 	else:
-		if mdfVersion in gameNameMDFVersionDict:
-			gameName = gameNameMDFVersionDict[mdfVersion]
+		gameName = gameNameForMDFVersion(mdfVersion, default=None)
+		if gameName is not None:
 			if gameName in MDFGameNameConflictDict:
 				gameName = resolveMDFGameNameConflict(gameName, mdfFile, filePath)
 				print(f"MDF version {str(mdfVersion)} is used by more than one game, detected {gameName}")
@@ -169,7 +169,7 @@ def importMDFFile(filePath,parentCollection = None,mdfFile = None):
 	for index, material in enumerate(mdfFile.materialList):
 		name = formatREMaterialObjectName("Material", index, material.materialName)
 		materialObj = createEmpty(name,[("~TYPE",MDF_MATERIAL_TYPE)],None,mdfCollection)
-		#gameName = getMDFVersionToGameName(mdfVersion)
+		#gameName = gameNameForMDFVersion(mdfVersion)
 		if gameName != -1:
 			materialObj.re_mdf_material.gameName = gameName
 		materialObj.re_mdf_material.materialName = material.materialName
@@ -342,7 +342,7 @@ def buildMDF(mdfCollectionName,mdfVersion = None,onlyMaterialNames = None,useBle
 	onlyMaterialNames = normalizeMaterialNameFilter(onlyMaterialNames)
 	if mdfVersion == None:
 		
-		mdfVersion = getMDFVersionToGameName(bpy.context.scene.re_mdf_toolpanel.activeGame)
+		mdfVersion = mdfVersionForGame(bpy.context.scene.re_mdf_toolpanel.activeGame)
 		reindexMaterials(mdfCollection, stripSuffix = False)
 	if mdfCollection != None:
 		#Export paths always pass an explicit version, so reindexMaterials above never

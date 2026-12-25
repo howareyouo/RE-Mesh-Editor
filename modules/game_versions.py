@@ -9,20 +9,26 @@ from .mesh.game_profile import ALL_PROFILES, profilesByFileVersion
 # numeric key resolves to the row flagged mdfAliasWinner and every mdfAlias row
 # appears in the name direction. Built from profilesByFileVersion so RE Verse's
 # mdf2.20 is listed even though it has no row of its own.
-gameNameMDFVersionDict = {
+_GAME_BY_MDF_VERSION = {
 	gameProfile.mdfVersion: gameProfile.name
 	for gameProfile in profilesByFileVersion.values()
 	if gameProfile.mdfAliasWinner
 }
-gameNameMDFVersionDict.update({
+_MDF_VERSION_BY_GAME = {
 	gameProfile.name: gameProfile.mdfVersion
 	for gameProfile in ALL_PROFILES
 	if gameProfile.mdfAlias
-})
+}
+
+MDF_FILE_VERSIONS = tuple(_GAME_BY_MDF_VERSION)
 
 
-def getMDFVersionToGameName(gameName):
-    return gameNameMDFVersionDict.get(gameName, -1)
+def mdfVersionForGame(gameName, default=-1):
+	return _MDF_VERSION_BY_GAME.get(gameName, default)
+
+
+def gameNameForMDFVersion(mdfVersion, default=-1):
+	return _GAME_BY_MDF_VERSION.get(mdfVersion, default)
 
 
 # game name -> tex file version (the number in the .tex.<N> extension).
@@ -34,8 +40,8 @@ gameNameToTexVersionDict = {
 }
 
 
-def getTexVersion(gameName):
-    return gameNameToTexVersionDict.get(gameName, -1)
+def texVersionForGame(gameName, default=-1):
+	return gameNameToTexVersionDict.get(gameName, default)
 
 
 # Mesh file extension -> MDF file extension, used to locate the .mdf2 file next
@@ -64,6 +70,14 @@ for _gameProfile in profilesByFileVersion.values():
         continue
     texVersionDict[_gameProfile.mdfVersion] = f".{_gameProfile.texVersion}"
 texVersionDict = dict(sorted(texVersionDict.items()))
+
+
+def texVersionExtension(mdfVersion, gameName=None):
+	texVersion = texVersionDict.get(mdfVersion, "")
+	gameTexVersion = texVersionForGame(gameName)
+	if mdfVersion not in TEX_VERSION_UNCONFIRMED_MDF and mdfVersionForGame(gameName) == mdfVersion and gameTexVersion > 0:
+		texVersion = f".{gameTexVersion}"
+	return texVersion
 
 
 # Mesh file extension -> sfur file extension, used to locate the .sfur file

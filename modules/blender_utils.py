@@ -26,6 +26,44 @@ def getPreferenceFlag(name, default = True):
 	except Exception:
 		return default
 
+def getChunkPathList(gameName):
+	"""Return the absolute chunk paths saved for gameName in addon preferences."""
+	return [bpy.path.abspath(item.path) for item in getAddonPreferences().chunkPathList_items if item.gameName == gameName]
+
+def addChunkPath(chunkPath, gameName):
+	"""Append a chunk path for gameName to addon preferences."""
+	item = getAddonPreferences().chunkPathList_items.add()
+	item.gameName = gameName
+	item.path = chunkPath
+	print(f"Saved chunk path for {gameName}: {chunkPath}")
+
+def abspathIfRelative(path):
+	"""Convert a Blender // relative path to a real absolute path, returning path unchanged otherwise."""
+	try:
+		if "//" in path:
+			return os.path.realpath(bpy.path.abspath(path))
+	except Exception:
+		pass
+	return path
+
+def applyArmatureRotate90(armatureObj, body=None):
+	"""Rotate an armature object 90 degrees around X, apply rotation, and restore prior selection.
+
+	body runs while the armature is selected and after transform_apply (used to apply pose scales)."""
+	prevSelection = bpy.context.selected_objects
+	for obj in prevSelection:
+		obj.select_set(False)
+	armatureObj.matrix_world = armatureObj.matrix_world @ rotate90Matrix
+	armatureObj.select_set(True)
+	bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+	try:
+		if body is not None:
+			body()
+	finally:
+		armatureObj.select_set(False)
+		for obj in prevSelection:
+			obj.select_set(True)
+
 # Image color spaces by Color Interop Forum ID (Blender 5.3+) so material and texture
 # setup keeps working when a project uses a non-default OpenColorIO configuration
 # (e.g. ACES), where the color space names differ. Older Blender falls back to names.
@@ -84,6 +122,17 @@ def createRECollection(collectionName, parentCollection=None, color_tag=None, cu
 	else:
 		bpy.context.scene.collection.children.link(collection)
 	return collection
+
+def getCollection(collectionName, parentCollection=None, makeNew=False):
+	"""Return the named collection, creating and linking it when missing or makeNew is set."""
+	if makeNew or not bpy.data.collections.get(collectionName):
+		collection = bpy.data.collections.new(collectionName)
+		collectionName = collection.name
+		if parentCollection != None:
+			parentCollection.children.link(collection)
+		else:
+			bpy.context.scene.collection.children.link(collection)
+	return bpy.data.collections[collectionName]
 
 def getBlenderSafeBoneName(boneName):
 	"""Return a Blender-safe bone name, hashing if it exceeds the 63-char limit.
@@ -144,6 +193,7 @@ MDF_COLLECTION_TYPE = "RE_MDF_COLLECTION"
 MESH_COLLECTION_TYPE = "RE_MESH_COLLECTION"
 SFUR_COLLECTION_TYPE = "RE_SFUR_COLLECTION"
 MDF_MATERIAL_TYPE = "RE_MDF_MATERIAL"
+SFUR_ENTRY_TYPE = "RE_SFUR_ENTRY"
 
 def isMDFCollection(collection):
 	"""True if the collection is an RE MDF collection (by ~TYPE or .mdf2 name)."""
@@ -309,7 +359,7 @@ def findMDFCollectionForMesh(meshCollection):
 		if collection != None:
 			return collection
 	# 2. Sibling MDF collection under the same parent collection
-	for parent in (col for col in bpy.data.collections if meshCollection.name in col.children):
+	for parent in iterParentCollections(meshCollection):
 		for child in parent.children:
 			if isMDFCollection(child):
 				return child
@@ -328,25 +378,6 @@ def iterParentCollections(collection):
 	for candidate in bpy.data.collections:
 		if collection.name in candidate.children:
 			yield candidate
-
-def findMeshCollectionForObject(obj):
-	"""Return the RE mesh collection an object's meshes are exported from.
-
-	Imported objects are usually linked to a per-LOD child collection ("Main Mesh
-	LOD0 - Body.mesh"), and those children match isMeshCollection too, so this walks
-	up to the outermost mesh collection of the chain. Returns None when the object
-	isn't inside a mesh collection."""
-	for collection in obj.users_collection:
-		current = collection
-		while isMeshCollection(current):
-			parentCollection = next(
-				(parent for parent in iterParentCollections(current) if isMeshCollection(parent)), None)
-			if parentCollection == None:
-				break
-			current = parentCollection
-		if isMeshCollection(current):
-			return current
-	return None
 
 def findMeshCollectionForMDF(mdfCollection):
 	"""Find the mesh collection that belongs to an MDF collection.

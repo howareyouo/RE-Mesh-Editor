@@ -91,11 +91,6 @@ if bpy is not None:
             col1 = split.column()
             col2 = split.column()
 
-            """
-            layout.prop(self,"currentError")
-            row.label(text =f"Error {str(self.currentError)} / {str(len(bpy.context.scene.re_mesh_error_list))}")
-            if self.currentError <= len(bpy.context.scene.re_mesh_error_list):
-            """
 
             if len(self.errorList_items) != 0:
                 item = self.errorList_items[self.errorList_index]

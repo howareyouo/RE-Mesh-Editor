@@ -4,6 +4,7 @@ from ..dds.file_dds import DDS, DX10_Header, DDSFile, getDDSHeader
 
 from .file_re_tex import RE_TexFile, MipData, CompressedImageHeader,GDEFLATE_VERSIONS
 from ..gen_functions import raiseWarning
+from ..game_versions import texVersionForGame
 from ..gdeflate.gdeflate import GDeflate, GDeflateCompressionLevel, GDeflateError
 from ..ddsconv.directx.texconv import Texconv
 from .enums import tex_format_enum as texenum
@@ -34,6 +35,17 @@ GDEFLATE_LEVELS = {
     "BEST_RATIO": GDeflateCompressionLevel.BEST_RATIO,
 }
 
+def gdeflateLevelForPreference(preferenceKey):
+    return GDEFLATE_LEVELS.get(preferenceKey, DEFAULT_GDEFLATE_LEVEL)
+
+
+def defaultDDSCompressionType(fileName):
+    lowerName = fileName.lower()
+    if "_alb" in lowerName or "_emi." in lowerName:
+        return "BC7_UNORM_SRGB"
+    return "BC7_UNORM"
+
+
 def _getGDeflateCompressor():
     compressor = getattr(_gdeflateThreadLocal, 'compressor', None)
     if compressor is None:
@@ -52,7 +64,6 @@ def TexToDDS(tex, imageIndex):
     bpps = ddsBpps[texenum.texFormatToDXGIStringDict[tex.header.format]]
     dds.header.dwPitchOrLinearSize = (
         dds.header.dwWidth * dds.header.dwHeight * bpps) // 8
-    #dds.header.dwDepth = tex.header.depth
     dds.header.dwDepth = tex.header.depth
     dds.header.dwMipMapCount = tex.header.mipCount
     dds.header.ddpfPixelFormat.dwSize = 32
@@ -79,12 +90,7 @@ def TexToDDS(tex, imageIndex):
         texenum.texFormatToDXGIStringDict[tex.header.format]]
     # D3D10_RESOURCE_DIMENSION_TEXTURE2D
     dds.header.dx10Header.resourceDimension = 3
-    """ Image Arrays are exported as multiple files, hence this is commented out
-    if tex.header.cubemapMarker != 0:
-        dds.header.dx10Header.arraySize = tex.header.imageCount // 6
-    else:
-        dds.header.dx10Header.arraySize = tex.header.imageCount
-    """
+    # Image arrays are exported as multiple files, each with arraySize 1.
     dds.header.dx10Header.arraySize = 1
     dds.header.dx10Header.miscFlags2 = 0
     dds.data = tex.GetTextureData(imageIndex)
@@ -104,7 +110,6 @@ def convertTexFileToDDS(texPath, outputPath):
         texInfo["outDDSList"].append(outputPath)
     else:
         digitCount = max((2,len(str(texFile.tex.header.imageCount))))
-        #print("TEX ARRAY FOUND")
         newOutPathRoot = os.path.splitext(outputPath)[0] + " #ARRAY_"
         for i in range(texFile.tex.header.imageCount):
             newOutputPath = f"{newOutPathRoot}{str(i).zfill(digitCount)}.dds"
@@ -112,7 +117,6 @@ def convertTexFileToDDS(texPath, outputPath):
             ddsFile.dds = TexToDDS(texFile.tex, i)
             ddsFile.write(newOutputPath)
             texInfo["outDDSList"].append(newOutputPath)
-            #print(f"Wrote {newOutputPath}")
     return texInfo
 
 
@@ -129,10 +133,6 @@ def makeTexHeader(texVersion, ddsHeader, imageCount, mipStart=0, mipEnd=None):
     texHeader.imageCount = imageCount
     texHeader.mipCount = mipCount  # For DMC5/RE2
     texHeader.imageMipHeaderSize = mipCount << 4
-    #texHeader.imageCount = (ddsHeader.dwMipMapCount << 12) | imageCount
-    #print(f"imageCount {imageCount}")
-    #print(f"dwMipMapCount {ddsHeader.dwMipMapCount}")
-    #print(f"tex image count {texHeader.imageCount}")
     if mipStart > 0:  # Header dimensions must match the largest mip actually contained in the file
         texHeader.width = max(ddsHeader.dwWidth >> mipStart, 1)
         texHeader.height = max(ddsHeader.dwHeight >> mipStart, 1)
@@ -165,9 +165,9 @@ def padding(image, ddsSl, capSl, linecount):
     return out.tobytes()
 
 
-def packageTextures(ddsHeader, ddsList, compress, formatData, mipStart=0, mipEnd=None, compressionLevel=None):
+def packageTextures(ddsHeader, ddsList, formatData, mipStart=0, mipEnd=None, compressionLevel=None, compress=False):
     """Pads and compresses textures aas needed, stores information relative to their size for header generation"""
-    compressor = _getGDeflateCompressor()
+    compressor = None
     if compressionLevel is None:
         compressionLevel = DEFAULT_GDEFLATE_LEVEL
     if mipEnd == None:
@@ -185,15 +185,16 @@ def packageTextures(ddsHeader, ddsList, compress, formatData, mipStart=0, mipEnd
         bytelen = xcount*ycount*z*mpacketSize
         return xcount, ycount, z, mpacketSize, bytelen
 
+    # Prefix byte offsets of each mip so any mipStart slice starts at the exact byte
+    mipByteOffsets = [0]
+    for mip in range(max(mipEnd, mipStart)):
+        mipByteOffsets.append(mipByteOffsets[-1] + mipDimensions(mip)[4])
+
     miptex = []
     for dds in ddsList:
-        offset = 0
-        # Skip past the byte range of the mips that aren't part of this file
-        for mip in range(mipStart):
-            offset += mipDimensions(mip)[4]
+        offset = mipByteOffsets[mipStart]
         mips = []
         minima = formatData.scanlineMinima
-        #print(f"image {tex}")
         for mip in range(mipStart, mipEnd):
             xcount, ycount, z, mpacketSize, bytelen = mipDimensions(mip)
             x = tmath.ruD(ddsHeader.dwWidth, 2**mip)
@@ -205,6 +206,9 @@ def packageTextures(ddsHeader, ddsList, compress, formatData, mipStart=0, mipEnd
                                    capcomScanline, ycount*z)
             uncompressedSize = capcomScanline * ycount
             if x * y >= 64 and compress:
+                # Lazy: only load the GDeflate DLL when a mip is actually compressed
+                if compressor is None:
+                    compressor = _getGDeflateCompressor()
                 try:
                     compressedPaddedMipmap = compressor.compress(
                         paddedMipmap, compressionLevel)
@@ -220,14 +224,14 @@ def packageTextures(ddsHeader, ddsList, compress, formatData, mipStart=0, mipEnd
             parsel = (mipData, (xcount, ycount))
             mips.append(parsel)
             offset += bytelen
-            #assert len(parsel[0]) == bytelen
         miptex.append(mips)
     return miptex
 
 
-def storeTextures(ddsHeader, texFile, miptex, compress):
+def storeTextures(ddsHeader, texFile, miptex):
     texHeader = texFile.tex.header
     texVersion = texHeader.version
+    compress = texVersion in GDEFLATE_VERSIONS
     imageCount = len(miptex)
     # Use the mip count actually stored in this file, the mip chain may have been split for streaming
     mipCount = len(miptex[0]) if miptex else 0
@@ -236,14 +240,10 @@ def storeTextures(ddsHeader, texFile, miptex, compress):
     mipbase = baseHeader + mipstride*imageCount*mipCount
     offset = 0x0
     mipoffset = 0x0
-    tex = []
     for texture in miptex:
-        mips = []
         mipHeaders = []
         for mip, (mipData, texelCount) in enumerate(texture):
             mipmap, uncompressedSize, compressedSize, scanlineSize = mipData
-            tx, ty = texelCount
-            mips.append(mipmap)
             mipEntry = MipData()
             mipEntry.mipOffset = mipbase+mipoffset
             mipEntry.uncompressedSize = uncompressedSize
@@ -257,7 +257,6 @@ def storeTextures(ddsHeader, texFile, miptex, compress):
                 texFile.tex.imageHeaderList.append(imageHeader)
             offset += compressedSize
             mipoffset += uncompressedSize
-        tex.append(mips)
         texFile.tex.imageMipDataList.append(mipHeaders)
     return texFile
 
@@ -267,8 +266,8 @@ def getTexFileFromDDS(ddsList, texVersion, mipStart=0, mipEnd=None, compressionL
     isGDeflate = texVersion in GDEFLATE_VERSIONS
     newTexFile = makeTexHeader(texVersion, ddsHeader, len(ddsList), mipStart, mipEnd)
     formatData = format_ops.packetSizeData(newTexFile.tex.header.formatString)
-    miptex = packageTextures(ddsHeader, ddsList, isGDeflate, formatData, mipStart, mipEnd, compressionLevel)
-    return storeTextures(ddsHeader, newTexFile, miptex, isGDeflate)
+    miptex = packageTextures(ddsHeader, ddsList, formatData, mipStart, mipEnd, compressionLevel, compress=isGDeflate)
+    return storeTextures(ddsHeader, newTexFile, miptex)
 
 
 # Mips with both dimensions at or above this size are written into the streaming tex file
@@ -430,3 +429,88 @@ def ImageListToDDS(imageConvertList,outDir,generateMipMaps):
             except Exception as err:
                 print(f"Failed to convert {inPath} - {err}")
     #DLL stays loaded for the next conversion batch (Texconv() is cheap via the module cache)
+
+
+def _convertSingleDDSToTex(ddsPath, texVersion, outDir, createStreamingTex, compressionLevel):
+    """Convert a single DDS file to .tex inside a worker thread (GDeflate-heavy path)."""
+    baseName = os.path.splitext(os.path.split(ddsPath)[1])[0]
+    texPath = os.path.join(outDir, baseName) + f".tex.{str(texVersion)}"
+    print(str(texPath))
+    # The streaming tex holds the high resolution mips, the copy operator
+    # recognizes it by the #STREAMING marker and places it in the streaming folder
+    streamingOutPath = os.path.join(outDir, baseName + " #STREAMING") + f".tex.{str(texVersion)}" if createStreamingTex else None
+    DDSToTex([ddsPath], texVersion, texPath, streamingFlag=createStreamingTex, streamingOutPath=streamingOutPath, compressionLevel=compressionLevel)
+
+
+def convertTexDDSList(fileNameList, inDir, outDir, gameName, createStreamingTex=False, texToPNG=False, compressionLevel=DEFAULT_GDEFLATE_LEVEL):
+    ddsConversionList = []
+    ddsArrayConversionDict = {}
+    texConversionList = []
+    texVersion = texVersionForGame(gameName, default=28)
+
+    conversionCount = 0
+    failCount = 0
+
+    for fileName in fileNameList:
+        fullPath = os.path.join(inDir, fileName)
+        if not os.path.isfile(fullPath):
+            continue
+        lowerName = fileName.lower()
+        if lowerName.endswith(".dds"):
+            if " #ARRAY_" in fileName:
+                key = fileName.split(" #ARRAY_", 1)[0]
+                ddsArrayConversionDict.setdefault(key, []).append(fullPath)
+            else:
+                ddsConversionList.append(fullPath)
+                print(str(fullPath))
+        elif ".tex." in lowerName:
+            texConversionList.append(fullPath)
+
+    if ddsConversionList or ddsArrayConversionDict:
+        os.makedirs(outDir, exist_ok=True)
+
+        #Single Texture Conversion
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as executor:
+            futureToPath = {executor.submit(_convertSingleDDSToTex, ddsPath, texVersion, outDir, createStreamingTex, compressionLevel): ddsPath for ddsPath in ddsConversionList}
+            for future in concurrent.futures.as_completed(futureToPath):
+                try:
+                    future.result()
+                    conversionCount += 1
+                except Exception as err:
+                    print(f"Failed to convert {futureToPath[future]} - {err}")
+                    failCount += 1
+
+        #Array Texture Conversion
+        for key in ddsArrayConversionDict:
+            ddsPathList = sorted(ddsArrayConversionDict[key])
+            texPath = os.path.join(outDir, key + f".tex.{str(texVersion)}")
+            streamingOutPath = os.path.join(outDir, key + " #STREAMING" + f".tex.{str(texVersion)}") if createStreamingTex else None
+            DDSToTex(ddsPathList, texVersion, texPath, streamingFlag=createStreamingTex, streamingOutPath=streamingOutPath, compressionLevel=compressionLevel)
+            conversionCount += 1
+
+    ddsToPNGConversionList = []
+    if texConversionList:
+        os.makedirs(outDir, exist_ok=True)
+        for texPath in texConversionList:
+            try:
+                texInfo = convertTexFileToDDS(texPath, texPath.split(".tex.")[0] + ".dds")
+                if texToPNG:
+                    ddsToPNGConversionList.extend(texInfo["outDDSList"])
+                conversionCount += 1
+            except Exception as err:
+                print(f"Failed to convert {texPath} - {str(err)}")
+                failCount += 1
+    if ddsToPNGConversionList:
+        texConv = Texconv()
+
+        for ddsPath in ddsToPNGConversionList:
+            try:
+                texConv.convert_to_png(ddsPath, out=outDir, verbose=False)
+            except Exception as err:
+                print(f"Failed to convert {ddsPath} - {err}")
+            try:
+                if os.path.isfile(ddsPath):
+                    os.remove(ddsPath)
+            except:
+                pass
+    return (conversionCount, failCount)

@@ -5,7 +5,7 @@ from bpy.types import Operator
 
 from .blender_re_sfur import createCurveEmpty,reindexEntries,createSFurCollection
 from ..naming import formatREMaterialObjectName
-from ..blender_utils import MDF_MATERIAL_TYPE,checkNameUsage,tag_redraw
+from ..blender_utils import MDF_MATERIAL_TYPE,SFUR_ENTRY_TYPE,checkNameUsage,tag_redraw
 
 class WM_OT_NewSFurHeader(Operator):
 	bl_label = "Create SFur Collection"
@@ -55,26 +55,25 @@ class WM_OT_AddFurEntry(Operator):
 		sFurCollection = bpy.context.scene.re_mdf_toolpanel.sFurCollection
 		
 		tag_redraw(bpy.context)
-		if sFurCollection != None:
-			materialName = None
-			if bpy.context.active_object != None and bpy.context.active_object.get("~TYPE") == MDF_MATERIAL_TYPE:
-				materialName = bpy.context.active_object.re_mdf_material.materialName
-			
-			currentIndex = 0
-			subName = "Shell Fur " + str(currentIndex).zfill(2)
-			while(checkNameUsage(subName,checkSubString=True,objList = sFurCollection.all_objects)):
-				currentIndex +=1
-				subName = "Shell Fur " + str(currentIndex).zfill(2)
-				
-			if materialName == None:
-				materialName = "ShellFurMat"+str(currentIndex).zfill(2)
-			name = formatREMaterialObjectName("Shell Fur", currentIndex, materialName)
-			furObj = createCurveEmpty(name,[("~TYPE","RE_SFUR_ENTRY")],None,sFurCollection)
-			furObj.re_sfur_data.materialName = materialName
-			self.report({"INFO"},"Added shell fur entry.")
-			return {'FINISHED'}
-		else:
+		if sFurCollection is None:
 			return {'CANCELLED'}
+		materialName = None
+		if bpy.context.active_object != None and bpy.context.active_object.get("~TYPE") == MDF_MATERIAL_TYPE:
+			materialName = bpy.context.active_object.re_mdf_material.materialName
+
+		currentIndex = 0
+		subName = "Shell Fur " + str(currentIndex).zfill(2)
+		while(checkNameUsage(subName,checkSubString=True,objList = sFurCollection.all_objects)):
+			currentIndex +=1
+			subName = "Shell Fur " + str(currentIndex).zfill(2)
+
+		if materialName == None:
+			materialName = "ShellFurMat"+str(currentIndex).zfill(2)
+		name = formatREMaterialObjectName("Shell Fur", currentIndex, materialName)
+		furObj = createCurveEmpty(name,[("~TYPE",SFUR_ENTRY_TYPE)],None,sFurCollection)
+		furObj.re_sfur_data.materialName = materialName
+		self.report({"INFO"},"Added shell fur entry.")
+		return {'FINISHED'}
 
 
 # Registration

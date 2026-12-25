@@ -1,5 +1,5 @@
-# Blender background test: the export bounding sphere fit (modules/mesh/blender_re_mesh_utils.py
-# imports bpy). Run with: blender --background --factory-startup --python tests/test_bounding_sphere.py
+# System-python test: the export bounding sphere fit (modules/mesh/file_re_mesh.py, no bpy needed).
+# Run with: python tests/test_bounding_sphere.py
 import math
 import os
 import sys
@@ -7,9 +7,10 @@ import sys
 import numpy as np
 
 ADDON_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ADDON_ROOT)
+if ADDON_ROOT not in sys.path:
+    sys.path.insert(0, ADDON_ROOT)
 
-from modules.mesh.blender_re_mesh_utils import bounding_sphere_ritter
+from modules.mesh.file_re_mesh import bounding_sphere_ritter
 
 
 def checkCloud(label, points, expectedRadius):

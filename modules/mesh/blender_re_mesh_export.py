@@ -5,19 +5,22 @@ import time
 import math
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from types import SimpleNamespace
+from typing import NamedTuple
 from mathutils import Vector
-from .file_re_mesh import writeREMesh, ParsedREMeshToREMesh, Sphere, AABB, meshFileVersionToGameNameDict, setAABB
-from .mesh_versions import PRAGMATA_BLEND_SHAPE_FILE_VERSIONS
+from .file_re_mesh import (writeREMesh, ParsedREMeshToREMesh, Sphere, AABB, meshFileVersionToGameNameDict, setAABB,
+                           bounding_sphere_ritter)
+from .mesh_versions import PRAGMATA_BLEND_SHAPE_FILE_VERSIONS, weightPackingFor
 from .re_mesh_parse import ParsedREMesh, VisconGroup, LODLevel, SubMesh, ParsedBone, Skeleton, BlendShape
 from .re_mesh_export_errors import addErrorToDict, printErrorDict, showREMeshErrorWindow, printWarningDict
 from ..gen_functions import raiseWarning, y, printElapsed, formatMs, parseFileVersion, ENABLE_EXPORT_WARNINGS
-from ..naming import parseREMeshGroupID, parseREMeshObjectMaterialName, resolveREMeshMaterialName, stripBlenderUserSuffix
+from ..naming import (parseREMeshGroupID, parseREMeshObjectMaterialName, resolveREMeshMaterialName,
+                      stripBlenderUserSuffix, resolveSymmetricBoneIndex)
 from ..blender_utils import (showMessageBox, showErrorMessageBox, findMDFCollectionForMesh, getMDFMaterialNames, rotateNeg90Matrix,
-                             iterMeshLODCollections, iterCollectionMeshObjects)
+                             iterMeshLODCollections, iterCollectionMeshObjects, getCollection)
 from ..mdf.file_re_mdf import readMDF
 from ..mdf.blender_re_mesh_mdf import findMDFPathFromMeshPath
-from .blender_re_mesh_utils import (SHAPEKEY_PREFIX, triangulateMesh, bounding_sphere_ritter, getCollection,
-                                    _game_settings, _resolve_symmetry_bone_index,
+from .blender_re_mesh_utils import (SHAPEKEY_PREFIX, triangulateMesh,
                                     applyPragmataExportOrderAndStreams, assemblePragmataBlendAux)
 from .re_mesh_seam_weld import weldSeamNormals, printSeamWeldStats
 
@@ -66,7 +69,6 @@ def solveRepeatedUVs(selection):
 	# grouping, so no EDIT-mode / bmesh pass is needed at all. Returns a dict
 	# {object name: array(new_vertex -> original_vertex)} so weight extraction
 	# in _gatherSubMesh can read vertex groups through the mapping.
-	context = bpy.context
 	uv_remap_dict = {}
 	for selectedObj in selection:
 		if selectedObj.type != "MESH":
@@ -127,12 +129,12 @@ def solveRepeatedUVs(selection):
 
 
 # RE Toolbox Split Sharp Edges
-def splitSharpEdges():
-	context = bpy.context
-	if context.selected_objects != []:
-		selection = context.selected_objects
-	else:
-		selection = bpy.context.scene.objects
+def splitSharpEdges(selection=None):
+	if selection is None:
+		if bpy.context.selected_objects != []:
+			selection = bpy.context.selected_objects
+		else:
+			selection = bpy.context.scene.objects
 	for selectedObj in selection:
 		if selectedObj.type != "MESH":
 			continue
@@ -169,11 +171,26 @@ def splitSharpEdges():
 
 
 
-def _gatherSubMesh(task, profile, maxFaces, armatureBoneNameSet):
+class _SubMeshTask(NamedTuple):
+	parsedSubMesh: object
+	evaluatedSubMeshData: object
+	rawName: str
+	meshHasUV: bool
+	meshHasUV2: bool
+	meshHasColor: bool
+	vertexGroupCount: int
+	vgNameList: list
+	shapeKeyGroupIndices: set
+	hasWeight: bool
+	hasSecondaryWeight: bool
+	uvRemap: object
+	armatureBoneNameSet: object
+
+
+def _gatherSubMesh(task, profile):
 	(parsedSubMesh, evaluatedSubMeshData, rawName, meshHasUV, meshHasUV2, meshHasColor,
 	 vertexGroupCount, vgNameList, shapeKeyGroupIndices,
 	 hasWeight, hasSecondaryWeight, uvRemap, armatureBoneNameSet) = task
-	min_w = MIN_WEIGHT
 	maxWeightsPerVertex, maxWeightsPerVertexExtended, _, padWithLastWeightIndex, extendedWeights = profile
 	errs = []  # (code, name) collected locally, merged on main thread
 	bbox_gi = []   # raw group index for every weighted-bone assignment (for bone bbox)
@@ -190,7 +207,7 @@ def _gatherSubMesh(task, profile, maxFaces, armatureBoneNameSet):
 		if np.any(loop_total != 3):
 			errs.append(("NonTriangulatedFace", rawName))
 		parsedSubMesh.faceList = loop_vert_idx.reshape(-1, 3).astype(np.uint32)
-		if n_polys > maxFaces:
+		if n_polys > MAX_FACES:
 			errs.append(("MaxFacesExceeded", rawName))
 	else:
 		parsedSubMesh.faceList = []
@@ -362,7 +379,7 @@ def _export_build_skeleton(armatureObj, rotate90, preserveBoneMatrices):
 			parsedBone.boneIndex = boneIndexDict[bone.name]
 			parsedBone.nextSiblingIndex = -1
 			parsedBone.nextChildIndex = -1
-			parsedBone.symmetryBoneIndex = _resolve_symmetry_bone_index(
+			parsedBone.symmetryBoneIndex = resolveSymmetricBoneIndex(
 				bone.name, boneIndexDict, allBoneNames)
 
 			if bone.parent != None:
@@ -379,8 +396,7 @@ def _export_build_skeleton(armatureObj, rotate90, preserveBoneMatrices):
 				parsedBone.nextChildIndex = boneIndexDict[bone.children[0].name]
 			# Get matrices
 			if preserveBoneMatrices and bone.get("reMeshWorldMatrix"):
-				if bone.get("reMeshWorldMatrix"):
-					parsedBone.worldMatrix.matrix = [list(row) for row in bone["reMeshWorldMatrix"]]
+				parsedBone.worldMatrix.matrix = [list(row) for row in bone["reMeshWorldMatrix"]]
 				if bone.get("reMeshLocalMatrix"):
 					parsedBone.localMatrix.matrix = [list(row) for row in bone["reMeshLocalMatrix"]]
 				if bone.get("reMeshInverseMatrix"):
@@ -401,8 +417,6 @@ def _export_build_skeleton(armatureObj, rotate90, preserveBoneMatrices):
 				parsedBone.inverseMatrix.matrix = [list(row) for row in inverseMatrix]
 
 			skeleton.boneList.append(parsedBone)
-			if len(armatureObj.data.bones) == 0:
-				raiseWarning("Armature contains no bones, skipping armature.")
 	else:
 		print(f"Armature: None")
 		armatureObj = None
@@ -519,40 +533,24 @@ def _cloneLODSubMeshObjects(lod, options, dg, meshVersion, cloneMeshNameDict, de
 
 def _solveUVAndSharpEdgeData(doubledUVList, sharpEdgeSplitList):
 	#Runs the data-layer fixes on the flagged clones: repeated-UV solve (returns a CLN-name ->
-	#vertex-remap dict consumed during extraction) and sharp-edge splitting. Both blocks juggle
-	#object selection, so they run before any parallel work.
+	#vertex-remap dict consumed during extraction) and sharp-edge splitting. Explicit lists are
+	#passed directly so scene selection is left untouched and no bpy.ops selection is needed.
 	uvRemapDict = dict()  # CLN name -> new-vertex->original-vertex mapping (data-layer UV solve)
-	if doubledUVList != []:
+	if doubledUVList:
 		uvSolveStart = time.time()
-		previousSelection = bpy.context.selected_objects
-		bpy.ops.object.select_all(action='DESELECT')
-		for obj in doubledUVList:
-			obj.select_set(True)
-
 		try:
-			remaps = solveRepeatedUVs(selection=bpy.context.selected_objects)
+			remaps = solveRepeatedUVs(selection=doubledUVList)
 			if remaps:
 				uvRemapDict.update(remaps)
 		except Exception as err:
 			raiseWarning(f"Failed to solve repeated UVs. {str(err)}")
 		printElapsed("Solve repeated UVs", uvSolveStart, suffix=f" ({len(doubledUVList)} meshes).")
 
-		for obj in previousSelection:
-			obj.select_set(True)
-
-	if sharpEdgeSplitList != []:
-		previousSelection = bpy.context.selected_objects
-		bpy.ops.object.select_all(action='DESELECT')
-		for obj in sharpEdgeSplitList:
-			obj.select_set(True)
+	if sharpEdgeSplitList:
 		try:
-			splitSharpEdges()
+			splitSharpEdges(selection=sharpEdgeSplitList)
 		except Exception as err:
 			raiseWarning(f"Failed to split sharp edges. {str(err)}")
-
-		bpy.ops.object.select_all(action='DESELECT')
-		for obj in previousSelection:
-			obj.select_set(True)
 	return uvRemapDict
 
 def _resolveExportedMaterialNames(visconSubMeshes, options, cloneMeshNameDict, errorDict):
@@ -580,13 +578,234 @@ def _resolveExportedMaterialNames(visconSubMeshes, options, cloneMeshNameDict, e
 	return exportedMaterialNames
 
 
+def _buildSubMeshTask(rawsubmesh, submeshIndex, materialName, cloneMeshNameDict, materialIndexDict,
+                      errorDict, options, parsedMesh, armatureObj, uvRemapDict, armatureBoneNameSet):
+	evaluatedSubMeshData = bpy.data.objects[cloneMeshNameDict[rawsubmesh.name]].data
+	# Weight data is read from the CLONE mesh (evaluatedSubMeshData), whose vertex-group
+	# index space may differ from the original object after new_from_object(). Use the
+	# clone's own vertex groups for the count, bounds check, remap and shapekey indices.
+	# NOTE: vertex-group NAMES/indices live on the OBJECT, not on the Mesh (Mesh has no vertex_groups),
+	# so read those from the clone object.
+	cloneObj = bpy.data.objects[cloneMeshNameDict[rawsubmesh.name]]
+	vertexGroupCount = len(cloneObj.vertex_groups)
+	triangulateMesh(evaluatedSubMeshData)
+	if len((evaluatedSubMeshData.vertices)) == 0:
+		addErrorToDict(errorDict, "NoVerticesOnSubMesh", rawsubmesh.name)
+
+	if len((evaluatedSubMeshData.polygons)) == 0:
+		addErrorToDict(errorDict, "NoFacesOnSubMesh", rawsubmesh.name)
+	parsedSubMesh = SubMesh()
+	parsedSubMesh.subMeshIndex = submeshIndex
+	# Exported material name, resolved once in the pre-pass above from the
+	# evaluated clone and the object name (see resolveREMeshMaterialName).
+	if materialName not in materialIndexDict:
+		materialIndexDict[materialName] = len(parsedMesh.materialNameList)
+		parsedMesh.materialNameList.append(materialName)
+		parsedMesh.nameList.append(materialName)
+	parsedSubMesh.materialIndex = materialIndexDict[materialName]
+	# Convert to global
+	if options["rotate90"]:
+		subMeshWorldMatrix = rotateNeg90Matrix @ rawsubmesh.matrix_world
+	else:
+		subMeshWorldMatrix = rawsubmesh.matrix_world
+
+	evaluatedSubMeshData.transform(subMeshWorldMatrix)
+	# evaluatedSubMeshData.normals_split_custom_set_from_vertices([vert.normal for vert in evaluatedSubMeshData.vertices])
+	if len(evaluatedSubMeshData.uv_layers) > 0:
+		try:
+			evaluatedSubMeshData.calc_tangents()
+		except:
+			pass
+	if len(evaluatedSubMeshData.vertices) > MAX_VERTICES_EXTENDED:
+		addErrorToDict(errorDict, "MaxVerticesExceeded", rawsubmesh.name)
+	if len(evaluatedSubMeshData.vertices) > MAX_VERTICES:
+		parsedMesh.bufferHasIntFaces = True
+		raiseWarning(
+			f"{rawsubmesh.name} exceeded the standard limit of {str(MAX_VERTICES)} vertices. Enabling extended vertex limit of {str(MAX_VERTICES_EXTENDED)}.")
+
+	# Resolve weight-remap and shapekey indices in the CLONE mesh's vertex-group
+	# index space (where the weight group indices are actually read from). The raw
+	# group indices are stored during extraction and remapped on the main thread
+	# once the weighted-bone table is known.
+	vgNameList = [vg.name for vg in cloneObj.vertex_groups]
+
+	# DD2 shape key vertex group indices
+	shapeKeyGroupIndices = set(
+		idx for idx, name in enumerate(vgNameList) if name.startswith(SHAPEKEY_PREFIX))
+	if len(shapeKeyGroupIndices) != 0:
+		parsedMesh.bufferHasSecondaryWeight = True
+
+	parsedMesh.bufferHasPosition = True
+	parsedSubMesh.vertexPosList = np.zeros((len(evaluatedSubMeshData.vertices), 3), dtype=np.float32)
+	parsedMesh.bufferHasNorTan = True
+	parsedSubMesh.normalList = np.zeros((len(evaluatedSubMeshData.vertices), 3), dtype=np.float32)
+	parsedSubMesh.tangentList = np.zeros((len(evaluatedSubMeshData.vertices), 4), dtype="<B")
+	if armatureObj:
+		parsedMesh.bufferHasWeight = True
+		parsedSubMesh.weightList = np.zeros((len(evaluatedSubMeshData.vertices), 8), dtype=np.float32)
+		parsedSubMesh.weightIndicesList = np.zeros((len(evaluatedSubMeshData.vertices), 8),
+		                                           dtype="<H")  # ushort because of SF6
+		# In case weights exceed standard maximum
+		parsedSubMesh.extraWeightList = np.zeros((len(evaluatedSubMeshData.vertices), 8), dtype=np.float32)
+		parsedSubMesh.extraWeightIndicesList = np.zeros((len(evaluatedSubMeshData.vertices), 8),
+		                                                dtype="<H")  # ushort because of SF6
+		if parsedMesh.bufferHasSecondaryWeight:
+			parsedSubMesh.secondaryWeightList = np.zeros((len(evaluatedSubMeshData.vertices), 8), dtype=np.float32)
+			parsedSubMesh.secondaryWeightIndicesList = np.zeros(
+				(len(evaluatedSubMeshData.vertices), 8), dtype="<H")  # ushort because of SF6
+	if len(evaluatedSubMeshData.uv_layers) > 0 and len(evaluatedSubMeshData.uv_layers[0].data) > 0:
+		parsedSubMesh.uvList = np.zeros((len(evaluatedSubMeshData.vertices), 2), dtype=np.float32)
+		meshHasUV = True
+		parsedMesh.bufferHasUV = True
+	else:
+		meshHasUV = False
+		addErrorToDict(errorDict, "NoUVMapOnSubMesh", rawsubmesh.name)
+	if len(evaluatedSubMeshData.uv_layers) > 1 and len(evaluatedSubMeshData.uv_layers[1].data) > 0:
+		meshHasUV2 = True
+		parsedSubMesh.uv2List = np.zeros((len(evaluatedSubMeshData.vertices), 2), dtype=np.float32)
+		parsedMesh.bufferHasUV2 = True
+	else:
+		parsedSubMesh.uv2List = None
+		meshHasUV2 = False
+	if len(evaluatedSubMeshData.vertex_colors) > 0 and len(
+			evaluatedSubMeshData.vertex_colors[0].data) > 0:
+		parsedSubMesh.colorList = np.zeros((len(evaluatedSubMeshData.vertices), 4), dtype=np.float32)
+		meshHasColor = True
+		parsedMesh.bufferHasColor = True
+	else:
+		meshHasColor = False
+		parsedSubMesh.colorList = None
+
+	# Heavy (read-only) extraction is deferred to `_gatherSubMesh`, which runs
+	# in a thread pool after ALL mesh-mutating prep above has finished. We only
+	# record the task here; results are merged in submesh order below.
+	task = _SubMeshTask(
+		parsedSubMesh, evaluatedSubMeshData, rawsubmesh.name,
+		meshHasUV, meshHasUV2, meshHasColor,
+		vertexGroupCount, vgNameList, shapeKeyGroupIndices,
+		armatureObj != None, parsedMesh.bufferHasSecondaryWeight,
+		uvRemapDict.get(cloneMeshNameDict[rawsubmesh.name]),
+		armatureBoneNameSet,
+	)
+	return task, len(evaluatedSubMeshData.vertices), len(evaluatedSubMeshData.polygons)
+
+
+def _mergeSubMeshResult(visconGroup, res, rawsubmeshName, ctx):
+	# Serial merge (runs on main thread). Remap + bbox are deferred until the
+	# weighted-bone table is built from all groups' used_names.
+	parsedMesh = ctx.parsedMesh
+	ps, errs, bb, fl, used, vgNames = res
+	if fl:
+		parsedMesh.bufferHasExtraWeight = True
+	for code, name in errs:
+		if code.startswith("WARN_"):  # Non blocking, reported after the export finishes
+			addErrorToDict(ctx.warningDict, code[len("WARN_"):], name)
+		else:
+			addErrorToDict(ctx.errorDict, code, name)
+	visconGroup.subMeshList.append(ps)
+	if ctx.meshVersion in PRAGMATA_BLEND_SHAPE_FILE_VERSIONS:
+		# Pragmata blend shapes are exported automatically: sample per-vertex deltas
+		# from the ORIGINAL mesh's shape keys (the import writes them onto the source
+		# mesh; the worker thread never touches bpy). Runs on the main thread while
+		# the original objects still exist (clone cleanup happens after process_lods).
+		skVertCount = len(ps.vertexPosList)
+		rawsubmesh = bpy.data.objects.get(rawsubmeshName)
+		if (rawsubmesh is not None and rawsubmesh.data.shape_keys is not None
+				and len(rawsubmesh.data.shape_keys.key_blocks) > 1):
+			keyBlocks = rawsubmesh.data.shape_keys.key_blocks
+			basisBlock = keyBlocks[0]
+			if len(basisBlock.data) == skVertCount:
+				# Deltas transform by the rotation/scale (3x3) of the submesh world
+				# matrix, the same transform applied to the exported vertex positions
+				# (translation cancels out in the delta).
+				if ctx.options["rotate90"]:
+					subMeshWorldMatrix = rotateNeg90Matrix @ rawsubmesh.matrix_world
+				else:
+					subMeshWorldMatrix = rawsubmesh.matrix_world
+				blendRot = np.ascontiguousarray(subMeshWorldMatrix.to_3x3(), dtype=np.float32)
+				basisCo = np.empty(skVertCount * 3, dtype=np.float32)
+				basisBlock.data.foreach_get("co", basisCo)
+				basisCo = basisCo.reshape(-1, 3)
+				for kb in keyBlocks[1:]:
+					skCo = np.empty(skVertCount * 3, dtype=np.float32)
+					kb.data.foreach_get("co", skCo)
+					skCo = skCo.reshape(-1, 3)
+					blendShapeEntry = BlendShape()
+					blendShapeEntry.blendShapeName = kb.name
+					blendShapeEntry.deltas = ((skCo - basisCo) @ blendRot.T).astype(np.float32)
+					ps.blendShapeList.append(blendShapeEntry)
+			else:
+				raiseWarning(
+					f"Shape key vertex count mismatch on {rawsubmesh.name}; skipping blend shape export.")
+		# Restore retail vertex order from pragmata_src_index and collect the raw
+		# weight/aux/map streams (permutes ps in place, deltas included).
+		ctx.pragmataChunks.append(
+			applyPragmataExportOrderAndStreams(rawsubmesh, ps, skVertCount))
+	if used and ctx.armatureObj != None:
+		ctx.all_used_names.update(used)
+		ctx.all_submesh_vg.append((ps, vgNames, bb))
+
+
+def _remapLODWeightedBones(armatureObj, isFirstLOD, parsedMesh, remapDict, all_used_names, all_submesh_vg,
+                           boneMin, boneMax):
+	boneRemapStartTime = time.time()  # measure only the (now cheap) remap build+apply
+	if isFirstLOD:
+		armatureBoneDict = armatureObj.data.bones
+		remapIndex = 0
+		for bone in armatureBoneDict:
+			if bone.name in all_used_names:
+				parsedMesh.skeleton.weightedBones.append(bone.name)
+				remapDict[bone.name] = remapIndex
+				remapIndex += 1
+		if len(parsedMesh.skeleton.weightedBones) == 0:
+			raiseWarning(
+				f"No bones have any weights assigned to them. Defaulting all weights to {armatureBoneDict[0].name}")
+			parsedMesh.skeleton.weightedBones = [armatureBoneDict[0].name]
+		# Vectorized per-bone min/max accumulation (indexed by weighted-bone order)
+		_numWB = len(parsedMesh.skeleton.weightedBones)
+		boneMinArr = np.full((_numWB, 3), np.inf, dtype=np.float32)
+		boneMaxArr = np.full((_numWB, 3), -np.inf, dtype=np.float32)
+
+	if isFirstLOD or remapDict:  # always on first LOD (remap table now known), and on later LODs once built
+		# Remap raw group indices -> weighted-bone index (vectorized per submesh)
+		for ps, vgNames, bb in all_submesh_vg:
+			n = len(vgNames)
+			lookup = np.asarray([
+				remapDict.get(vgNames[i][len(SHAPEKEY_PREFIX):] if vgNames[i].startswith(SHAPEKEY_PREFIX) else vgNames[i], 0)
+				for i in range(n)], dtype=np.int32)
+			weightIdx = ps.weightIndicesList
+			if weightIdx is not None and len(weightIdx):
+				weightIdx[:] = lookup[weightIdx]
+				extra = ps.extraWeightIndicesList
+				if extra is not None and len(extra):
+					extra[:] = lookup[extra]
+				sec = ps.secondaryWeightIndicesList
+				if sec is not None and len(sec):
+					sec[:] = lookup[sec]
+			if isFirstLOD:
+				# Bone bounding-box: vectorized min/max scatter into per-bone boxes
+				bbox_gi, bbox_pos = bb
+				if len(bbox_gi):
+					rb = lookup[bbox_gi]
+					np.minimum.at(boneMinArr, rb, bbox_pos)
+					np.maximum.at(boneMaxArr, rb, bbox_pos)
+	# Materialize name-keyed bone boxes for the downstream bounding-box pass
+	if isFirstLOD:
+		boneMin = {name: boneMinArr[i].tolist()
+		           for i, name in enumerate(parsedMesh.skeleton.weightedBones)}
+		boneMax = {name: boneMaxArr[i].tolist()
+		           for i, name in enumerate(parsedMesh.skeleton.weightedBones)}
+	all_used_names.clear()
+	all_submesh_vg.clear()
+	return boneMin, boneMax, boneRemapStartTime
+
+
 def _export_process_lods(meshLODCollectionList, options, profile, parsedMesh, errorDict, warningDict, dg,
                           armatureObj, armatureBoneNameSet, deleteCopiedMeshList, cloneMeshNameDict,
                           meshVersion):
 	subMeshCount = 0
 	vertexCount = 0
 	faceCount = 0
-	addedMaterialsSet = set()
 	materialIndexDict = {}  # 材质名称到索引的映射，用于O(1)查找
 	# Loop through all lod collections, or the scene collection if there is no collections
 	meshDataStartTime = time.time()
@@ -624,216 +843,42 @@ def _export_process_lods(meshLODCollectionList, options, profile, parsedMesh, er
 			visconSubMeshes = visconDict[visconGroupID]
 			exportedMaterialNames = _resolveExportedMaterialNames(
 				visconSubMeshes, options, cloneMeshNameDict, errorDict)
-			for obj in visconSubMeshes:
-				cloneMeshData = bpy.data.objects[cloneMeshNameDict[obj.name]].data
-				cloneMaterialName = stripBlenderUserSuffix(
-					cloneMeshData.materials[0].name).strip() if len(cloneMeshData.materials) > 0 else ""
-				objectMaterialName = parseREMeshObjectMaterialName(obj.name)
-				exportedMaterialNames[obj.name] = resolveREMeshMaterialName(
-					obj.name, cloneMaterialName, options["useBlenderMaterialName"], fallback="NO_ASSIGNED_MATERIAL")
-				if options["useBlenderMaterialName"]:  # Material name from slot: error only if neither source is set
-					if cloneMaterialName == "" and objectMaterialName == "":
-						addErrorToDict(errorDict, "NoMaterialOnSubMesh", obj.name)
-				elif objectMaterialName == "":  # No usable "__" suffix: fall back to slot, or report a missing material
-					if cloneMaterialName != "":
-						print(f"Couldn't split material name on {obj.name}, using blender material name instead")
-					else:
-						addErrorToDict(errorDict, "NoMaterialOnSubMesh", obj.name)
 			# Sort by material name (case-insensitive, matching the Rename Meshes operator)
 			# so the submesh order is derived from the material, not the stale Sub_N suffix.
 			for submeshIndex, rawsubmesh in enumerate(
 					sorted(visconSubMeshes, key=lambda obj: exportedMaterialNames[obj.name].lower())):
 				print(f"    Sub Mesh {str(submeshIndex)}:{rawsubmesh.name}")
-				evaluatedSubMeshData = bpy.data.objects[cloneMeshNameDict[rawsubmesh.name]].data
-				# Weight data is read from the CLONE mesh (evaluatedSubMeshData), whose vertex-group
-				# index space may differ from the original object after new_from_object(). Use the
-				# clone's own vertex groups for the count, bounds check, remap and shapekey indices.
-				# NOTE: vertex-group NAMES/indices live on the OBJECT, not on the Mesh (Mesh has no vertex_groups),
-				# so read those from the clone object.
-				cloneObj = bpy.data.objects[cloneMeshNameDict[rawsubmesh.name]]
-				vertexGroupCount = len(cloneObj.vertex_groups)
-				triangulateMesh(evaluatedSubMeshData)
-				if len((evaluatedSubMeshData.vertices)) == 0:
-					addErrorToDict(errorDict, "NoVerticesOnSubMesh", rawsubmesh.name)
-
-				if len((evaluatedSubMeshData.polygons)) == 0:
-					addErrorToDict(errorDict, "NoFacesOnSubMesh", rawsubmesh.name)
-				parsedSubMesh = SubMesh()
-				parsedSubMesh.subMeshIndex = submeshIndex
-				# Exported material name, resolved once in the pre-pass above from the
-				# evaluated clone and the object name (see resolveREMeshMaterialName).
-				materialName = exportedMaterialNames[rawsubmesh.name]
-				if materialName not in addedMaterialsSet:
-					addedMaterialsSet.add(materialName)
-					materialIndexDict[materialName] = len(parsedMesh.materialNameList)
-					parsedMesh.materialNameList.append(materialName)
-					parsedMesh.nameList.append(materialName)
-					parsedSubMesh.materialIndex = materialIndexDict[materialName]
-				else:
-					parsedSubMesh.materialIndex = materialIndexDict[materialName]
-				# Convert to global
-				if options["rotate90"]:
-					subMeshWorldMatrix = rotateNeg90Matrix @ rawsubmesh.matrix_world
-				else:
-					subMeshWorldMatrix = rawsubmesh.matrix_world
-
-				evaluatedSubMeshData.transform(subMeshWorldMatrix)
-				# evaluatedSubMeshData.normals_split_custom_set_from_vertices([vert.normal for vert in evaluatedSubMeshData.vertices])
-				if len(evaluatedSubMeshData.uv_layers) > 0:
-					try:
-						evaluatedSubMeshData.calc_tangents()
-					except:
-						pass
-				if len(evaluatedSubMeshData.vertices) > MAX_VERTICES_EXTENDED:
-					addErrorToDict(errorDict, "MaxVerticesExceeded", rawsubmesh.name)
-				if len(evaluatedSubMeshData.vertices) > MAX_VERTICES:
-					parsedMesh.bufferHasIntFaces = True
-					raiseWarning(
-						f"{rawsubmesh.name} exceeded the standard limit of {str(MAX_VERTICES)} vertices. Enabling extended vertex limit of {str(MAX_VERTICES_EXTENDED)}.")
-				vertexCount += len(evaluatedSubMeshData.vertices)
-
-				faceCount += len(evaluatedSubMeshData.polygons)
-
-				# Resolve weight-remap and shapekey indices in the CLONE mesh's vertex-group
-				# index space (where the weight group indices are actually read from). The raw
-				# group indices are stored during extraction and remapped on the main thread
-				# once the weighted-bone table is known.
-				vgNameList = [vg.name for vg in cloneObj.vertex_groups]
-
-				# DD2 shape key vertex group indices
-				shapeKeyGroupIndices = set(
-					idx for idx, name in enumerate(vgNameList) if name.startswith(SHAPEKEY_PREFIX))
-				if len(shapeKeyGroupIndices) != 0:
-					parsedMesh.bufferHasSecondaryWeight = True
-
-				parsedMesh.bufferHasPosition = True
-				parsedSubMesh.vertexPosList = np.zeros((len(evaluatedSubMeshData.vertices), 3), dtype=np.float32)
-				parsedMesh.bufferHasNorTan = True
-				parsedSubMesh.normalList = np.zeros((len(evaluatedSubMeshData.vertices), 3), dtype=np.float32)
-				parsedSubMesh.tangentList = np.zeros((len(evaluatedSubMeshData.vertices), 4), dtype="<B")
-				if armatureObj:
-					parsedMesh.bufferHasWeight = True
-					parsedSubMesh.weightList = np.zeros((len(evaluatedSubMeshData.vertices), 8), dtype=np.float32)
-					parsedSubMesh.weightIndicesList = np.zeros((len(evaluatedSubMeshData.vertices), 8),
-					                                           dtype="<H")  # ushort because of SF6
-					# In case weights exceed standard maximum
-					parsedSubMesh.extraWeightList = np.zeros((len(evaluatedSubMeshData.vertices), 8), dtype=np.float32)
-					parsedSubMesh.extraWeightIndicesList = np.zeros((len(evaluatedSubMeshData.vertices), 8),
-					                                                dtype="<H")  # ushort because of SF6
-					if parsedMesh.bufferHasSecondaryWeight:
-						parsedSubMesh.secondaryWeightList = np.zeros((len(evaluatedSubMeshData.vertices), 8), dtype=np.float32)
-						parsedSubMesh.secondaryWeightIndicesList = np.zeros(
-							(len(evaluatedSubMeshData.vertices), 8), dtype="<H")  # ushort because of SF6
-				if len(evaluatedSubMeshData.uv_layers) > 0 and len(evaluatedSubMeshData.uv_layers[0].data) > 0:
-					parsedSubMesh.uvList = np.zeros((len(evaluatedSubMeshData.vertices), 2), dtype=np.float32)
-					meshHasUV = True
-					parsedMesh.bufferHasUV = True
-				else:
-					meshHasUV = False
-					addErrorToDict(errorDict, "NoUVMapOnSubMesh", rawsubmesh.name)
-				if len(evaluatedSubMeshData.uv_layers) > 1 and len(evaluatedSubMeshData.uv_layers[1].data) > 0:
-					meshHasUV2 = True
-					parsedSubMesh.uv2List = np.zeros((len(evaluatedSubMeshData.vertices), 2), dtype=np.float32)
-					parsedMesh.bufferHasUV2 = True
-				else:
-					parsedSubMesh.uv2List = None
-					meshHasUV2 = False
-				if len(evaluatedSubMeshData.vertex_colors) > 0 and len(
-						evaluatedSubMeshData.vertex_colors[0].data) > 0:
-					parsedSubMesh.colorList = np.zeros((len(evaluatedSubMeshData.vertices), 4), dtype=np.float32)
-					meshHasColor = True
-					parsedMesh.bufferHasColor = True
-				else:
-					meshHasColor = False
-					parsedSubMesh.colorList = None
-
-				# Heavy (read-only) extraction is deferred to `_gatherSubMesh`, which runs
-				# in a thread pool after ALL mesh-mutating prep above has finished. We only
-				# record the task here; results are merged in submesh order below.
-				subMeshTasks.append((
-					parsedSubMesh, evaluatedSubMeshData, rawsubmesh.name,
-					meshHasUV, meshHasUV2, meshHasColor,
-					vertexGroupCount, vgNameList, shapeKeyGroupIndices,
-					armatureObj != None, parsedMesh.bufferHasSecondaryWeight,
-					uvRemapDict.get(cloneMeshNameDict[rawsubmesh.name]),
-					armatureBoneNameSet,
-				))
+				task, nVerts, nFaces = _buildSubMeshTask(
+					rawsubmesh, submeshIndex, exportedMaterialNames[rawsubmesh.name],
+					cloneMeshNameDict, materialIndexDict, errorDict, options, parsedMesh,
+					armatureObj, uvRemapDict, armatureBoneNameSet)
+				subMeshTasks.append(task)
+				vertexCount += nVerts
+				faceCount += nFaces
 
 			# Run the submesh extraction in parallel, then merge results on the main thread.
 			# Mesh-mutating prep is already done, and foreach_get / numpy / bytes IO release
 			# the GIL, so worker threads overlap in real time (near-linear on multicore).
-
-			def _mergeSubMeshResult(res, rawsubmeshName):
-				# Serial merge (runs on main thread). Remap + bbox are deferred until the
-				# weighted-bone table is built from all groups' used_names.
-				ps, errs, bb, fl, used, vgNames = res
-				if fl:
-					parsedMesh.bufferHasExtraWeight = True
-				for code, name in errs:
-					if code.startswith("WARN_"):  # Non blocking, reported after the export finishes
-						addErrorToDict(warningDict, code[len("WARN_"):], name)
-					else:
-						addErrorToDict(errorDict, code, name)
-				visconGroup.subMeshList.append(ps)
-				if meshVersion in PRAGMATA_BLEND_SHAPE_FILE_VERSIONS:
-					# Pragmata blend shapes are exported automatically: sample per-vertex deltas
-					# from the ORIGINAL mesh's shape keys (the import writes them onto the source
-					# mesh; the worker thread never touches bpy). Runs on the main thread while
-					# the original objects still exist (clone cleanup happens after process_lods).
-					skVertCount = len(ps.vertexPosList)
-					rawsubmesh = bpy.data.objects.get(rawsubmeshName)
-					if (rawsubmesh is not None and rawsubmesh.data.shape_keys is not None
-							and len(rawsubmesh.data.shape_keys.key_blocks) > 1):
-						keyBlocks = rawsubmesh.data.shape_keys.key_blocks
-						basisBlock = keyBlocks[0]
-						if len(basisBlock.data) == skVertCount:
-							# Deltas transform by the rotation/scale (3x3) of the submesh world
-							# matrix, the same transform applied to the exported vertex positions
-							# (translation cancels out in the delta).
-							if options["rotate90"]:
-								subMeshWorldMatrix = rotateNeg90Matrix @ rawsubmesh.matrix_world
-							else:
-								subMeshWorldMatrix = rawsubmesh.matrix_world
-							blendRot = np.ascontiguousarray(subMeshWorldMatrix.to_3x3(), dtype=np.float32)
-							basisCo = np.empty(skVertCount * 3, dtype=np.float32)
-							basisBlock.data.foreach_get("co", basisCo)
-							basisCo = basisCo.reshape(-1, 3)
-							for kb in keyBlocks[1:]:
-								skCo = np.empty(skVertCount * 3, dtype=np.float32)
-								kb.data.foreach_get("co", skCo)
-								skCo = skCo.reshape(-1, 3)
-								blendShapeEntry = BlendShape()
-								blendShapeEntry.blendShapeName = kb.name
-								blendShapeEntry.deltas = ((skCo - basisCo) @ blendRot.T).astype(np.float32)
-								ps.blendShapeList.append(blendShapeEntry)
-						else:
-							raiseWarning(
-								f"Shape key vertex count mismatch on {rawsubmesh.name}; skipping blend shape export.")
-					# Restore retail vertex order from pragmata_src_index and collect the raw
-					# weight/aux/map streams (permutes ps in place, deltas included).
-					pragmataChunks.append(
-						applyPragmataExportOrderAndStreams(rawsubmesh, ps, skVertCount))
-				if used and armatureObj != None:
-					all_used_names.update(used)
-					all_submesh_vg.append((ps, vgNames, bb))
-
+			mergeCtx = SimpleNamespace(
+				parsedMesh=parsedMesh, options=options, meshVersion=meshVersion,
+				armatureObj=armatureObj, errorDict=errorDict, warningDict=warningDict,
+				pragmataChunks=pragmataChunks,
+				all_used_names=all_used_names, all_submesh_vg=all_submesh_vg,
+			)
 			gatherStart = time.time()
 			workers = min(len(subMeshTasks), os.cpu_count() if os.cpu_count() else 4)
-			if len(subMeshTasks) == 0:
-				pass
-			elif workers <= 1:
+			if workers <= 1:
 				for task in subMeshTasks:
-					_mergeSubMeshResult(_gatherSubMesh(task, profile, MAX_FACES, armatureBoneNameSet),
-					                    task[2])
+					_mergeSubMeshResult(visconGroup, _gatherSubMesh(task, profile), task.rawName, mergeCtx)
 			else:
 				results = [None] * len(subMeshTasks)
 				with ThreadPoolExecutor(max_workers=workers) as ex:
-					futures = {ex.submit(_gatherSubMesh, t, profile, MAX_FACES, armatureBoneNameSet): i for i, t in enumerate(subMeshTasks)}
+					futures = {ex.submit(_gatherSubMesh, t, profile): i for i, t in enumerate(subMeshTasks)}
 					for fut in as_completed(futures):
 						results[futures[fut]] = fut.result()
 				# Serial merge in original submesh order
 				for res, task in zip(results, subMeshTasks):
-					_mergeSubMeshResult(res, task[2])
+					_mergeSubMeshResult(visconGroup, res, task.rawName, mergeCtx)
 			print(
 				f"  Parallel submesh extraction took {formatMs(time.time() - gatherStart)} ms ({workers} workers, {len(subMeshTasks)} meshes).")
 
@@ -845,54 +890,9 @@ def _export_process_lods(meshLODCollectionList, options, profile, parsedMesh, er
 		# remap every submesh's raw group indices and fold bone bounding-box contributions
 		# in. This replaces the old serial all-vertex scan (which took ~900ms for a full LOD).
 		if armatureObj != None:
-			boneRemapStartTime = time.time()  # measure only the (now cheap) remap build+apply
-			if isFirstLOD:
-				armatureBoneDict = armatureObj.data.bones
-				remapIndex = 0
-				for bone in armatureBoneDict:
-					if bone.name in all_used_names:
-						parsedMesh.skeleton.weightedBones.append(bone.name)
-						remapDict[bone.name] = remapIndex
-						remapIndex += 1
-				if len(parsedMesh.skeleton.weightedBones) == 0:
-					raiseWarning(
-						f"No bones have any weights assigned to them. Defaulting all weights to {armatureBoneDict[0].name}")
-					parsedMesh.skeleton.weightedBones = [armatureBoneDict[0].name]
-				# Vectorized per-bone min/max accumulation (indexed by weighted-bone order)
-				_numWB = len(parsedMesh.skeleton.weightedBones)
-				boneMinArr = np.full((_numWB, 3), np.inf, dtype=np.float32)
-				boneMaxArr = np.full((_numWB, 3), -np.inf, dtype=np.float32)
-
-			if isFirstLOD or remapDict:  # always on first LOD (remap table now known), and on later LODs once built
-				# Remap raw group indices -> weighted-bone index (vectorized per submesh)
-				for ps, vgNames, bb in all_submesh_vg:
-					n = len(vgNames)
-					lookup = np.asarray([
-						remapDict.get(vgNames[i][len(SHAPEKEY_PREFIX):] if vgNames[i].startswith(SHAPEKEY_PREFIX) else vgNames[i], 0)
-						for i in range(n)], dtype=np.int32)
-					weightIdx = ps.weightIndicesList
-					if weightIdx is not None and len(weightIdx):
-						weightIdx[:] = lookup[weightIdx]
-						extra = ps.extraWeightIndicesList
-						if extra is not None and len(extra):
-							extra[:] = lookup[extra]
-						sec = ps.secondaryWeightIndicesList
-						if sec is not None and len(sec):
-							sec[:] = lookup[sec]
-					# Bone bounding-box: vectorized min/max scatter into per-bone boxes
-					bbox_gi, bbox_pos = bb
-					if len(bbox_gi):
-						rb = lookup[bbox_gi]
-						np.minimum.at(boneMinArr, rb, bbox_pos)
-						np.maximum.at(boneMaxArr, rb, bbox_pos)
-			# Materialize name-keyed bone boxes for the downstream bounding-box pass
-			if isFirstLOD:
-				boneMin = {name: boneMinArr[i].tolist()
-				           for i, name in enumerate(parsedMesh.skeleton.weightedBones)}
-				boneMax = {name: boneMaxArr[i].tolist()
-				           for i, name in enumerate(parsedMesh.skeleton.weightedBones)}
-			all_used_names.clear()
-			all_submesh_vg.clear()
+			boneMin, boneMax, boneRemapStartTime = _remapLODWeightedBones(
+				armatureObj, isFirstLOD, parsedMesh, remapDict, all_used_names,
+				all_submesh_vg, boneMin, boneMax)
 
 		if "+ Shadow LOD" in lod.name:
 			parsedMesh.shadowMeshLinkedLODList.append(parsedLODLevel)
@@ -1116,7 +1116,7 @@ def exportREMeshFile(filePath, options):
 	if bpy.context and bpy.context.active_object != None:
 		bpy.ops.object.mode_set(mode='OBJECT')
 
-	weightSettings = _game_settings(gameName, meshVersion)
+	weightSettings = weightPackingFor(gameName, meshVersion)
 	maxWeightedBones = weightSettings[2]
 
 	targetCollection = bpy.data.collections.get(options["targetCollection"])

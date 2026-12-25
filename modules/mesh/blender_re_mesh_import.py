@@ -7,16 +7,17 @@ from math import sqrt
 from mathutils import Vector, Matrix
 from .file_re_mesh import readREMesh, meshFileVersionToGameNameDict
 from .file_re_jcns import JCNSParseError, findJCNSPath, readJCNS
-from .blender_re_jcns_drivers import installSF6JCNSDrivers
 from .re_mesh_parse import ParsedREMesh
 from ..gen_functions import splitNativesPath, raiseWarning, y, printElapsed, formatMs, parseFileVersion
 from ..naming import formatREMeshObjectName
-from ..blender_utils import getBlenderSafeBoneName, setAssetPathFromFilePath, createEmpty, rotate90Matrix, rotateNeg90Matrix, MESH_COLLECTION_TYPE
+from ..blender_utils import (getBlenderSafeBoneName, setAssetPathFromFilePath, createEmpty,
+                             rotate90Matrix, rotateNeg90Matrix, MESH_COLLECTION_TYPE,
+                             applyArmatureRotate90, getCollection)
 from ..mdf.file_re_mdf import readMDF
 from ..mdf.blender_re_mesh_mdf import findMDFPathFromMeshPath, importMDF
 from ..mdf.blender_re_mdf import importMDFFile
 from ..sfur.blender_re_sfur import importSFurFile, findSFurPathFromMeshPath
-from .blender_re_mesh_utils import (SHAPEKEY_PREFIX, joinObjects, createMaterialDict, getCollection,
+from .blender_re_mesh_utils import (SHAPEKEY_PREFIX, joinObjects, createMaterialDict,
                                     findArmatureObjFromData,
                                     _IMPORT_PHASES, _phase_switch, _phase_reset,
                                     writePragmataVertAttrs, writePragmataCollectionProps)
@@ -70,9 +71,6 @@ def importSkeleton(parsedSkeleton, armatureName, collection, rotate90, targetArm
 					boneParentName = hashedNameDict[boneParentName]
 				boneParentList.append(
 					(editBone, boneParentName))  # Set bone parents after all bones have been imported
-			# editBone.parent = armatureData.edit_bones[boneNameIndexDict[bone.parentIndex]]
-			else:
-				bone.head = Vector([.0, .0, .01])
 
 			if bone.boundingBox != None:
 				editBone.length = sqrt((bone.boundingBox.max.x - bone.boundingBox.min.x) ** 2 + (
@@ -99,18 +97,7 @@ def importSkeleton(parsedSkeleton, armatureName, collection, rotate90, targetArm
 	bpy.ops.object.mode_set(mode='OBJECT')
 
 	if rotate90 and targetArmatureName not in bpy.data.objects:
-		prevSelection = bpy.context.selected_objects
-		for obj in prevSelection:
-			obj.select_set(False)
-
-		armatureObj.matrix_world = armatureObj.matrix_world @ rotate90Matrix
-		armatureObj.select_set(True)
-		# I would prefer not to use bpy.ops but the data.transform on armatures does not function correctly.
-		bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
-		armatureObj.select_set(False)
-
-		for obj in prevSelection:
-			obj.select_set(True)
+		applyArmatureRotate90(armatureObj)
 	return armatureObj
 
 
@@ -197,12 +184,12 @@ def buildBoneNameMaps(boneNameList):
 
 
 
-def importMesh(meshName="newMesh", vertexList=[], faceList=[], vertexNormalList=[], vertexColor0List=[],
-               vertexColor1List=[], UV0List=[], UV1List=[], UV2List=[], boneNameList=[],
-               vertexGroupWeightList=[], vertexGroupBoneIndicesList=[], extraVertexGroupWeightList=[],
-               extraVertexGroupBoneIndicesList=[], vertexGroupWeightListSecondary=[],
-               vertexGroupBoneIndicesListSecondary=[], boneNameRemapList=[], material="Material",
-               armature=None, collection=None, rotate90=True, blendShapeList=[]):
+def importMesh(meshName="newMesh", vertexList=(), faceList=(), vertexNormalList=(), vertexColor0List=(),
+               vertexColor1List=(), UV0List=(), UV1List=(), UV2List=(), boneNameList=(),
+               vertexGroupWeightList=(), vertexGroupBoneIndicesList=(), extraVertexGroupWeightList=(),
+               extraVertexGroupBoneIndicesList=(), vertexGroupWeightListSecondary=(),
+               vertexGroupBoneIndicesListSecondary=(), boneNameRemapList=(), material="Material",
+               armature=None, collection=None, rotate90=True, blendShapeList=()):
 	_phase_switch("construct")
 	meshData = bpy.data.meshes.new(meshName)
 	# Import vertices and faces
@@ -319,7 +306,7 @@ def importMesh(meshName="newMesh", vertexList=[], faceList=[], vertexNormalList=
 	# DD2 Shapekey Weights
 	# Import Secondary Weights
 
-	if vertexGroupWeightListSecondary != [] and boneNameList != []:
+	if len(vertexGroupWeightListSecondary) > 0 and len(boneNameList) > 0:
 		# Use precomputed secondary bone name map from buildBoneNameMaps (no duplicate work)
 		# Only create vertex groups for bones that get used
 		# Filter by active slots (same mask _importWeightsToGroup uses: primary weight > 0)
@@ -354,7 +341,7 @@ def importMesh(meshName="newMesh", vertexList=[], faceList=[], vertexNormalList=
 		bpy.context.scene.collection.objects.link(meshObj)
 
 	# Import Blend Shapes
-	if blendShapeList != []:
+	if len(blendShapeList) > 0:
 		skB = meshObj.shape_key_add(name="Basis")
 		skB.interpolation = 'KEY_LINEAR'
 
@@ -434,16 +421,13 @@ def _importMergedSubMeshes(subMeshList, materialName, LODNum, groupNum, boneName
 	per submesh) and import them as a single Blender mesh."""
 	vertParts = []
 	faceParts = []
-	offsets = []
-	offset = 0
+	vertOffset = 0
 	for subMesh in subMeshList:
-		offsets.append(offset)
-		offset += len(subMesh.vertexPosList)
-	for subMesh, vertOffset in zip(subMeshList, offsets):
 		vertParts.append(np.asarray(subMesh.vertexPosList, dtype=np.float32))
 		faces = np.asarray(subMesh.faceList)
 		# Promote before offsetting so uint16 face buffers can't wrap around
 		faceParts.append((faces.astype(np.int64) + vertOffset).astype(np.uint32))
+		vertOffset += len(subMesh.vertexPosList)
 
 	def _cat(attr, dtype=None):
 		return np.concatenate([np.asarray(getattr(s, attr), dtype=dtype) for s in subMeshList])
@@ -478,6 +462,15 @@ _LOD_MESH_SOURCES = {
 }
 
 
+def resolveBoneNameList(skeleton):
+	if skeleton != None:
+		if skeleton.weightedBones != []:
+			return skeleton.weightedBones
+		elif len(skeleton.boneList) != 0:  # No bone remap table
+			return [skeleton.boneList[0].boneName]
+	return []
+
+
 def importLODGroup(parsedMesh, meshType, meshCollection, materialDict, armatureObj, hiddenCollectionSet,
                    meshOffsetDict, importAllLODs=False, createCollections=True, importShadowMeshes=False,
                    rotate90=True, mergeGroups=False, importBoundingBoxes=False,
@@ -486,13 +479,7 @@ def importLODGroup(parsedMesh, meshType, meshCollection, materialDict, armatureO
 	targetLODList = getattr(parsedMesh, lodListAttr)
 	firstLOD = True
 
-	if parsedMesh.skeleton != None:
-		if parsedMesh.skeleton.weightedBones != []:
-			boneNameList = parsedMesh.skeleton.weightedBones
-		elif len(parsedMesh.skeleton.boneList) != 0:  # No bone remap table
-			boneNameList = [parsedMesh.skeleton.boneList[0].boneName]
-	else:
-		boneNameList = []
+	boneNameList = resolveBoneNameList(parsedMesh.skeleton)
 
 	if not importAllLODs and targetLODList != []:
 		targetLODList = [targetLODList[0]]
@@ -707,6 +694,42 @@ def importBoundingBoxes(meshBoundingBox, meshBoundingSphere, meshCollection, arm
 				                  armatureObj, bone.boneName, rotate90)
 
 
+def _logSF6JCNSDiagnostics(filePath, gameName, parsedMesh):
+	if gameName != "SF6":
+		return
+	meshBlendShapeNames = {
+		blendShape.blendShapeName
+		for lod in parsedMesh.mainMeshLODList
+		for visconGroup in lod.visconGroupList
+		for subMesh in visconGroup.subMeshList
+		for blendShape in subMesh.blendShapeList
+	}
+	if not meshBlendShapeNames:
+		return
+	jcnsPath = findJCNSPath(filePath)
+	if jcnsPath is None:
+		print("[SF6 JCNS] No matching JCNS file found")
+		return
+	try:
+		data = readJCNS(jcnsPath)
+		jcnsOutputNames = {
+			record.outputName
+			for record in data.recordList
+		}
+		matchedNames = meshBlendShapeNames & jcnsOutputNames
+
+		print(f"[SF6 JCNS] Using {jcnsPath}")
+		print(
+			f"[SF6 JCNS] Parsed "
+			f"{len(data.recordList)} records, "
+			f"{len(jcnsOutputNames)} unique outputs; "
+			f"matched {len(matchedNames)}/"
+			f"{len(meshBlendShapeNames)} imported blend shapes"
+		)
+	except JCNSParseError as error:
+		print(f"[SF6 JCNS] Could not parse SF6 JCNS file: {error}")
+
+
 meshGameNameConflictDict = set(["RE2RT"])  # Games that use the same mesh version
 
 
@@ -773,38 +796,7 @@ def importREMeshFile(filePath, options):
 	printElapsed("Mesh parsing", meshParseStartTime)
 	# SF6 JCNS blend shape diagnostics (ported from REME v0.73). Parsing only -
 	# the pose-corrective drivers in blender_re_jcns_drivers.py stay dormant.
-	sf6JCNSData = None
-	if gameName == "SF6":
-		meshBlendShapeNames = {
-			blendShape.blendShapeName
-			for lod in parsedMesh.mainMeshLODList
-			for visconGroup in lod.visconGroupList
-			for subMesh in visconGroup.subMeshList
-			for blendShape in subMesh.blendShapeList
-		}
-		if meshBlendShapeNames:
-			jcnsPath = findJCNSPath(filePath)
-			if jcnsPath is None:
-				print("[SF6 JCNS] No matching JCNS file found")
-			else:
-				try:
-					sf6JCNSData = readJCNS(jcnsPath)
-					jcnsOutputNames = {
-						record.outputName
-						for record in sf6JCNSData.recordList
-					}
-					matchedNames = meshBlendShapeNames & jcnsOutputNames
-
-					print(f"[SF6 JCNS] Using {jcnsPath}")
-					print(
-						f"[SF6 JCNS] Parsed "
-						f"{len(sf6JCNSData.recordList)} records, "
-						f"{len(jcnsOutputNames)} unique outputs; "
-						f"matched {len(matchedNames)}/"
-						f"{len(meshBlendShapeNames)} imported blend shapes"
-					)
-				except JCNSParseError as error:
-					print(f"[SF6 JCNS] Could not parse SF6 JCNS file: {error}")
+	_logSF6JCNSDiagnostics(filePath, gameName, parsedMesh)
 	armatureObj = None
 	parentCollection = None  # Collection for grouping mesh and mdf
 	if options["createCollections"]:
@@ -925,9 +917,7 @@ def importREMeshFile(filePath, options):
 			importBoundingBox(parsedMesh.boundingBox, f"Mesh Bounding Box", boundingBoxCollection,
 			                  rotate90=options["rotate90"])
 
-	# Dormant: SF6 JCNS pose-corrective drivers. Implementation is complete in
-	# blender_re_jcns_drivers.py; enable once verified against in-game pose data.
-	# installSF6JCNSDrivers(sf6JCNSData, [obj for obj in bpy.data.objects if obj.type == "MESH"], armatureObj)
+	# SF6 JCNS pose-corrective drivers (blender_re_jcns_drivers.py) stay dormant.
 
 	# Blender hide bones:
 	if options["hideArmature"] and armatureObj != None:

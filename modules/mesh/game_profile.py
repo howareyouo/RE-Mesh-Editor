@@ -4,7 +4,7 @@
 #   - modules/mesh/mesh_versions.py: remapped versions, mesh file version / remap /
 #     internal version maps, six weight and Pragmata blend shape sets
 #   - modules/game_versions.py: mdfVersionDict, texVersionDict, tex/mdf <-> game name
-#   - modules/mesh/blender_re_mesh_utils.py: _GAME_PROFILES weight packing
+#   - modules/mesh/mesh_versions.py: weightPackingFor weight packing
 # Adding a game means adding one row here.
 
 from typing import NamedTuple
@@ -40,7 +40,7 @@ DEFAULT_SKIN_WEIGHT_COUNT = 18
 
 
 class GameProfile(NamedTuple):
-	"""Immutable facts about one game. Get these from profile(), not by hand."""
+	"""Immutable facts about one game. Get these from profilesByName, profilesByFileVersion or profilesByRemapVersion, not by hand."""
 
 	name: str
 	# Name reported for this game's mesh file version; build variants report the
@@ -169,11 +169,20 @@ for _fileVersion, (_gameName, _mdfVersion, _texVersion) in _FILE_VERSION_ALIASES
 		internalVersion=None,
 	)
 
-profilesByRemapVersion = {
-	gameProfile.remapVersion: gameProfile
-	for gameProfile in ALL_PROFILES
-	if gameProfile.remapVersion is not None
+# Remap versions shared by several rows resolve to the preferred game regardless of row order.
+# Only MHWILDSBETA and MHWILDS share a remap version (130, resolves to MHWILDS).
+_REMAP_VERSION_PREFERRED_NAME = {
+	VERSION_MHWILDS: "MHWILDS",
 }
+
+profilesByRemapVersion = {}
+for _gameProfile in ALL_PROFILES:
+	if _gameProfile.remapVersion is None:
+		continue
+	if (_gameProfile.remapVersion in profilesByRemapVersion
+			and _REMAP_VERSION_PREFERRED_NAME.get(_gameProfile.remapVersion) != _gameProfile.name):
+		continue
+	profilesByRemapVersion[_gameProfile.remapVersion] = _gameProfile
 
 profilesByInternalVersion = {}
 # MHWILDSBETA, MHWILDS and ONI2 share 240704828, so an internal version resolves to
@@ -185,35 +194,3 @@ for _gameProfile in ALL_PROFILES:
 			and _INTERNAL_VERSION_PREFERRED_NAME.get(_gameProfile.internalVersion) != _gameProfile.name):
 		continue
 	profilesByInternalVersion[_gameProfile.internalVersion] = _gameProfile
-
-UNKNOWN_PROFILE = GameProfile(
-	name=None,
-	reportedName=None,
-	meshFileVersion=None,
-	mdfVersion=None,
-	texVersion=None,
-	remapVersion=None,
-	internalVersion=None,
-	sixWeight=False,
-	skinWeightCount=DEFAULT_SKIN_WEIGHT_COUNT,
-	weightPacking=DEFAULT_WEIGHT_PACKING,
-	pragmataBlendShape=False,
-	mdfAlias=False,
-	mdfAliasWinner=False,
-)
-
-
-def profile(key):
-	"""Return the cached GameProfile for a game name, mesh file version or remapped version.
-
-	Names ("PRAG") and mesh file versions (251121828, the number in the .mesh.<N>
-	extension) resolve exactly. A remapped version (VERSION_PRAG) resolves to the
-	retail game when two games share one. Unknown keys return UNKNOWN_PROFILE,
-	whose .name is None, instead of raising.
-	"""
-	if isinstance(key, str):
-		return profilesByName.get(key, UNKNOWN_PROFILE)
-	gameProfile = profilesByFileVersion.get(key)
-	if gameProfile is not None:
-		return gameProfile
-	return profilesByRemapVersion.get(key, UNKNOWN_PROFILE)

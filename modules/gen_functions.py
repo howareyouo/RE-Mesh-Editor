@@ -12,8 +12,6 @@ import subprocess
 
 # Pre-compiled struct objects (avoids repeated format string parsing)
 _struct_ubyte = struct.Struct('<B')
-_struct_byte = struct.Struct('<b')
-_struct_short = struct.Struct('<h')
 _struct_ushort = struct.Struct('<H')
 _struct_int = struct.Struct('<i')
 _struct_uint = struct.Struct('<I')
@@ -55,10 +53,6 @@ class textColors:
 
 def read_ubyte(file_object):
 	return _struct_ubyte.unpack(file_object.read(1))[0]
-def read_byte(file_object):
-	return _struct_byte.unpack(file_object.read(1))[0]
-def read_short(file_object):
-	return _struct_short.unpack(file_object.read(2))[0]
 def read_ushort(file_object):
 	return _struct_ushort.unpack(file_object.read(2))[0]
 def read_uint(file_object):
@@ -99,10 +93,6 @@ def read_unicode_string(file_object):#Reads unicode string from file into utf-8 
 	return value
 def write_ubyte(file_object, input):
 	file_object.write(_struct_ubyte.pack(input))
-def write_byte(file_object, input):
-	file_object.write(_struct_byte.pack(input))
-def write_short(file_object, input):
-	file_object.write(_struct_short.pack(input))
 def write_ushort(file_object, input):
 	file_object.write(_struct_ushort.pack(input))
 def write_uint(file_object, input):
@@ -205,9 +195,6 @@ class StringTableBuilder:
 		self._serialized.append(string)
 		self._cursor += len(string) * 2 + 2
 		return offset
-
-	def offset_of(self, string):
-		return self._offsets[string]
 
 	@property
 	def size(self):
@@ -444,5 +431,131 @@ def parseFileVersion(filepath, default=None):
 		return int(os.path.splitext(filepath)[1].replace(".", ""))
 	except:
 		return default
+
+
+def isVersionedExportPath(path):
+	"""Return True iff the basename has a non-empty stem and a numeric final extension."""
+	stem, sep, ext = os.path.basename(path).rpartition(".")
+	return bool(stem) and bool(sep) and ext.isdigit()
+
+
+def computeListMove(index, direction, length):
+	"""Return (neighbor, target, new_index) for moving one list item, or None at boundaries."""
+	neighbor = index + (-1 if direction == 'UP' else 1)
+	if not (0 <= index < length) or not (0 <= neighbor < length):
+		return None
+	return neighbor, index, neighbor
+
+
+def shouldSaveChunkPath(chunkPath, chunkPathList, gameName):
+	"""Return True iff chunkPath belongs in the saved chunk path list (chunkPathList[0] is current)."""
+	return (("re_chunk_000" in chunkPath or "re_dlc_stm" in chunkPath)
+	        and chunkPath not in chunkPathList[1:] and gameName != -1)
+
+
+def planMDFPathLookup(meshPath, gameName=None):
+	"""Pure candidate planner for findMDFPathFromMeshPath (no bpy, isfile or glob calls).
+
+	Returns (isKnownVersion, steps).
+	isKnownVersion is True iff mdfVersionDict has os.path.splitext(meshPath)[1].
+
+	steps is a list of uniform 2-tuples (kind, value):
+	  - kind == "file":      value is an UNESCAPED literal path (str) to test with os.path.isfile(value).
+	  - kind == "file_warn": value is an UNESCAPED literal path (str) tested with os.path.isfile(value)
+	                         exactly like "file", except before testing it the caller prints the
+	                         console progress line that preceded this candidate in the original:
+	                             print(f"Could not find {fname(prevPath)}.\\n Trying alternate mdf names...")
+	                         where prevPath is the value of the immediately preceding step (always
+	                         "file" or "file_warn") and fname is modules.gen_functions.fname.
+	  - kind == "glob":      value is a wildcard pattern whose root was glob.escape()'d (str), to look
+	                         up with wildCardFileSearch(value); a non-None return is a hit.
+
+	Execution protocol for the caller:
+	  1. If isKnownVersion is False, first emit (optional, matches original console output):
+	         raiseWarning(f"Attempting to import unknown mdf version (parsed mesh version: {os.path.splitext(meshPath)[1]}). Falling back to wildcard file search.")
+	  2. Walk steps in order and take the FIRST hit:
+	       - "file" / "file_warn": hit iff os.path.isfile(value) (print the file_warn line first).
+	       - "glob": hit iff wildCardFileSearch(value) returns non-None (that return value is mdfPath).
+	  3. If no step hits, mdfPath is None (caller may log its final "Could not find ..." message; guard
+	     against mdfPath being None, which the original passed straight to os.path.basename).
+
+	Why first-hit-wins reproduces the original if-chain exactly: in the original every reassignment
+	of mdfPath in the known-version branch was guarded by `not os.path.isfile(mdfPath)` on the previous
+	candidate, so the first existing candidate was never overwritten. All "file" steps use the raw
+	(unescaped) root so paths containing '[' or ']' resolve correctly via os.path.isfile.
+	"""
+	from .game_versions import mdfVersionDict
+
+	split = meshPath.split(".mesh")
+	fileRoot = split[0]
+	meshVersion = os.path.splitext(meshPath)[1]
+	mdfVersion = mdfVersionDict.get(meshVersion)
+	isKnownVersion = mdfVersion is not None
+
+	steps = []
+	if not isKnownVersion:
+		escRoot = glob.escape(fileRoot)
+		steps.append(("glob", f"{escRoot}.mdf2.*"))
+		steps.append(("glob", f"{escRoot}_Mat.mdf2.*"))
+		steps.append(("glob", f"{escRoot}_v00.mdf2.*"))
+		if fileRoot.endswith("_f"):
+			# DD2 female armor uses male mdf, so replace trailing _f with _m
+			steps.append(("glob", f"{escRoot[:-1] + 'm'}.mdf2.*"))
+		return isKnownVersion, steps
+
+	steps.append(("file", f"{fileRoot}.mdf2{mdfVersion}"))
+	underscorePath = os.path.join(os.path.dirname(fileRoot), "_" + os.path.basename(fileRoot))
+	steps.append(("file_warn", f"{underscorePath}.mdf2{mdfVersion}"))
+	steps.append(("file_warn", f"{fileRoot}_Mat.mdf2{mdfVersion}"))
+	# TODO: suspicious extension composition, confirm against game files
+	steps.append(("file_warn", f"{fileRoot}.mdf2_{mdfVersion}"))
+	# TODO: suspicious extension composition, confirm against game files
+	steps.append(("file_warn", f"{fileRoot}.mdf2_o{mdfVersion}"))
+
+	if gameName == "RE9":
+		steps.append(("file", f"{fileRoot}_00.mdf2{mdfVersion}"))
+		steps.append(("file_warn", f"{fileRoot}_01.mdf2{mdfVersion}"))
+		steps.append(("file_warn", f"{fileRoot}_02.mdf2{mdfVersion}"))
+
+	if fileRoot.endswith("_f"):
+		steps.append(("file", f"{fileRoot[:-1] + 'm'}.mdf2{mdfVersion}"))#DD2 female armor uses male mdf
+
+	baseName = os.path.basename(fileRoot)
+	dirName = os.path.dirname(fileRoot)
+	if baseName.startswith("SM_"):
+		steps.append(("file", f"{os.path.join(dirName, baseName[1:])}.mdf2{mdfVersion}"))#DR Stage meshes, SM_ to M_
+
+	if "wcs" in fileRoot:#SF6 world tour models
+		steps.append(("file", os.path.join(dirName, "00", baseName + f"_00_v00.mdf2{mdfVersion}")))
+
+	if meshVersion == ".2102020001" and "sk_" in fileRoot.lower():
+		meshDir = os.path.dirname(meshPath)
+		fileName = os.path.basename(meshPath).split(".mesh")[0].lower().replace("sk_", "m_")
+		steps.append(("file", os.path.join(meshDir, "Material", f"{fileName}.mdf2{mdfVersion}")))
+
+	if gameName is not None and gameName == "MHWILDS":
+		meshDir = os.path.dirname(meshPath)
+		fileName = os.path.basename(meshPath).split(".mesh")[0].lower()
+		if fileName.startswith("ch"):
+			dirSplit = re.split("Character", meshDir, 1, flags=re.IGNORECASE)
+			if fileName.count("_") == 2 and len(dirSplit) == 2:#Some models use materials from other gender
+				isMale = "_000_" in fileName
+				if isMale:
+					newDir = dirSplit[1].replace("000", "001", 1)
+					newFileName = fileName.replace("_000_", "_001_")
+				else:
+					newDir = dirSplit[1].replace("001", "000", 1)
+					newFileName = fileName.replace("_001_", "_000_")
+				steps.append(("file", os.path.join(dirSplit[0] + "Character" + newDir, f"{newFileName}.mdf2{mdfVersion}")))
+		if fileName.startswith("mesh_") and "ui_mesh" in meshDir and fileName.count("_") == 3:
+			#Minimap textures
+			nameParts = fileName.split("_")
+			stageID = nameParts[1]
+			section = nameParts[3]
+			newDir = os.path.join(os.path.dirname(meshDir), f"{stageID}_a00").replace("ui_mesh", "ui_material", 1)
+			steps.append(("file", os.path.join(newDir, f"mat_{stageID}_{section}.mdf2{mdfVersion}")))
+			steps.append(("file", os.path.join(newDir, f"mat_{stageID}_00.mdf2{mdfVersion}")))
+
+	return isKnownVersion, steps
 
 

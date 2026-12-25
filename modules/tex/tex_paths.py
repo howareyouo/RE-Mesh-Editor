@@ -68,6 +68,27 @@ def replaceTextureFileBaseName(fileName, newBaseName):
 	return newBaseName + fileName[len(baseName):]
 
 
+def planTextureBindingReplacements(paths, findReplacePairs):
+	"""Apply find/replace pairs sequentially to each path.
+
+	Returns (newPaths, totalReplaceCount, changedIndices) using the exact sequential
+	count/replace rules of the replace operator so preview and execution agree.
+	Empty find values are skipped."""
+	validPairs = [(findVal, replaceVal) for findVal, replaceVal in findReplacePairs if findVal]
+	newPaths = []
+	changedIndices = []
+	totalReplaceCount = 0
+	for index, path in enumerate(paths):
+		newPath = path
+		for findVal, replaceVal in validPairs:
+			totalReplaceCount += newPath.count(findVal)
+			newPath = newPath.replace(findVal, replaceVal)
+		newPaths.append(newPath)
+		if newPath != path:
+			changedIndices.append(index)
+	return newPaths, totalReplaceCount, changedIndices
+
+
 def getStreamingTexturePath(texPath):
 	"""Returns the streaming tex path for a tex file inside a mod directory.
 

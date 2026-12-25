@@ -9,7 +9,7 @@ from bpy.props import StringProperty, BoolProperty, IntProperty, EnumProperty, C
 from bpy.types import Operator, AddonPreferences
 
 from . import addon_updater_ops
-from .modules.gen_functions import formatByteSize, getFolderSize, openFolder
+from .modules.gen_functions import formatByteSize, getFolderSize, openFolder, computeListMove
 
 # The addon's registered module name; equals __init__.py's __name__.
 ADDON_NAME = __package__
@@ -64,10 +64,14 @@ class RemoveItemOperator(bpy.types.Operator):
 	bl_label = "Remove Selected Path"
 
 	def execute(self, context):
-		chunkList = bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_items
-		index = bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_index
-		chunkList.remove(index)
-		bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_index = min(max(0, index - 1), len(chunkList) - 1)
+		prefs = context.preferences.addons[ADDON_NAME].preferences
+		chunkList = prefs.chunkPathList_items
+		index = prefs.chunkPathList_index
+		if 0 <= index < len(chunkList):
+			chunkList.remove(index)
+			prefs.chunkPathList_index = max(0, min(index - 1, len(chunkList) - 1))
+		else:
+			prefs.chunkPathList_index = 0
 		return {'FINISHED'}
 
 # Operator to reorder items in the list
@@ -76,23 +80,23 @@ class ReorderItemOperator(bpy.types.Operator):
 	bl_description = "Change the order in which files will be searched"
 	bl_label = "Reorder Item"
 
-	direction: bpy.props.EnumProperty(
+	direction: EnumProperty(
 		items=[('UP', "Up", ""), ('DOWN', "Down", "")],
 		default='UP'
 	)
 
 	def move_index(self):
-		index = bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_index
-		list_length = len(bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_items)
-		new_index = index + (-1 if self.direction == 'UP' else 1)
-		bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_index = max(0,min(new_index,list_length))
+		prefs = bpy.context.preferences.addons[ADDON_NAME].preferences
+		list_length = len(prefs.chunkPathList_items)
+		move = computeListMove(prefs.chunkPathList_index, self.direction, list_length)
+		prefs.chunkPathList_index = move[2] if move is not None else max(0, min(prefs.chunkPathList_index, list_length - 1))
 		
 	def execute(self, context):
-		chunkList = bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_items
-		index = bpy.context.preferences.addons[ADDON_NAME].preferences.chunkPathList_index
-		
-		neighbor = index + (-1 if self.direction == 'UP' else 1)
-		chunkList.move(neighbor, index)
+		prefs = context.preferences.addons[ADDON_NAME].preferences
+		chunkList = prefs.chunkPathList_items
+		move = computeListMove(prefs.chunkPathList_index, self.direction, len(chunkList))
+		if move is not None:
+			chunkList.move(move[0], move[1])
 		self.move_index()
 		return {'FINISHED'}
 
@@ -169,41 +173,41 @@ class REMeshPreferences(AddonPreferences):
 	chunkPathList_items: CollectionProperty(type=ChunkPathPropertyGroup)
 	chunkPathList_index: IntProperty(name="")
 	# addon updater preferences
-	auto_check_update: bpy.props.BoolProperty(
+	auto_check_update: BoolProperty(
 	    name = "Auto-check for Update",
 	    description = "If enabled, auto-check for updates using an interval",
 	    default = False,
 	)
-	updater_interval_months: bpy.props.IntProperty(
+	updater_interval_months: IntProperty(
 	    name='Months',
 	    description = "Number of months between checking for updates",
 	    default=0,
 	    min=0
 	)
-	updater_interval_days: bpy.props.IntProperty(
+	updater_interval_days: IntProperty(
 	    name='Days',
 	    description = "Number of days between checking for updates",
 	    default=7,
 	    min=0,
 	)
-	updater_interval_hours: bpy.props.IntProperty(
+	updater_interval_hours: IntProperty(
 	    name='Hours',
 	    description = "Number of hours between checking for updates",
 	    default=0,
 	    min=0,
 	    max=23
 	)
-	updater_interval_minutes: bpy.props.IntProperty(
+	updater_interval_minutes: IntProperty(
 	    name='Minutes',
 	    description = "Number of minutes between checking for updates",
 	    default=0,
 	    min=0,
 	    max=59
 	)
-	textureCacheSizeString: bpy.props.StringProperty(
+	textureCacheSizeString: StringProperty(
 	    default="",
 	)
-	textureCacheCheckDate: bpy.props.StringProperty(
+	textureCacheCheckDate: StringProperty(
 	    default="",
 	)
 

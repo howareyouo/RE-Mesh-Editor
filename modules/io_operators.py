@@ -14,10 +14,11 @@ from .gen_functions import parseFileVersion, raiseWarning, splitNativesPath
 from .blender_utils import (printEditorHeader, isMDFCollection, isMeshCollection, isSFurCollection,
                             findMDFCollectionForMesh, getMeshMaterialNames, resolveSourcePath,
                             getAddonPreferences, sourceMDFVersion)
-from .game_versions import mdfVersionDict
+from .game_versions import mdfVersionDict, mdfVersionForGame
 from .mesh.file_re_mesh import meshFileVersionToGameNameDict
-from .mesh.blender_re_mesh import importREMeshFile, exportREMeshFile
-from .game_versions import gameNameMDFVersionDict
+from .mesh.blender_re_mesh_import import importREMeshFile
+from .mesh.blender_re_mesh_export import exportREMeshFile
+from .mesh.re_mesh_propertyGroups import MESH_EXPORT_BOOL_KWARGS, MESH_EXPORT_OPTION_KEYS
 from .mdf.blender_re_mdf import importMDFFile, exportMDFFile
 from .fbxskel.blender_re_fbxskel import importFBXSkelFile, exportFBXSkelFile
 from .sfur.blender_re_sfur import importSFurFile, exportSFurFile
@@ -200,9 +201,7 @@ def drawCollectionWarning(layout, self, attributeName, validator, invalidMessage
 	elif collectionName == "":
 		_drawInvalidCollection(layout, invalidMessage)
 	else:
-		row = layout.row()
-		row.label(icon="ERROR",text="Chosen collection doesn't exist.")
-		row.alert=True
+		_drawInvalidCollection(layout, "Chosen collection doesn't exist.")
 
 
 class ImportREMesh(Operator, ImportHelper):
@@ -528,7 +527,7 @@ class ExportREMesh(Operator, ExportHelper):
 				(".250604100", "Monster Hunter Stories 3", "Monster Hunter Stories 3"),
 			   ]
 		)
-	targetCollection: bpy.props.StringProperty(
+	targetCollection: StringProperty(
 		name="",
 		description = "Set the collection containing the meshes to be exported.\nNote: Mesh collections are red and end with .mesh",
 		update = update_targetMeshCollection
@@ -539,42 +538,18 @@ class ExportREMesh(Operator, ExportHelper):
 	   default = False)
 
 	
-	exportAllLODs : BoolProperty(
-	   name = "Export All LODs",
-	   description = "Export all LODs. If disabled, only LOD0 will be exported. Note that LODs meshes must be grouped inside a collection for each level and that collection must be contained in another collection. See a mesh with LODs imported for reference on how it should look. A target collection must also be set",
-	   default = True)
-	exportBlendShapes : BoolProperty(
-	   name = "Export Blend Shapes",
-	   description = "Exports blend shapes from mesh if present",
-	   default = True)
-	rotate90 : BoolProperty(
-	   name = "Convert Z Up To Y Up",
-	   description = "Rotates objects 90 degrees for export. Leaving this option enabled is recommended",
-	   default = True)
+	exportAllLODs : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["exportAllLODs"])
+	exportBlendShapes : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["exportBlendShapes"])
+	rotate90 : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["rotate90"])
 	autoSolveRepeatedUVs : BoolProperty(
 	   name = "Auto Solve Repeated UVs",
 	   description = "Splits connected UV islands if present. The mesh format does not allow for multiple uvs assigned to a vertex.\nNOTE: This will modify the exported mesh. If auto smooth is disabled on the mesh, the normals may change",
 	   default = True)
-	preserveSharpEdges : BoolProperty(
-	   name = "Split Sharp Edges",
-	   description = "Edge splits all edges marked as sharp to preserve them on the exported mesh.\nNOTE: This will modify the exported mesh",
-	   default = True)
-	weldSeamNormals : BoolProperty(
-	   name = "Weld Seam Normals",
-	   description = "Weld the split normals of the duplicate vertices along UV seams so both sides share one normal. Fixes the brightness step along seams that looks like a broken texture.\nVertices whose normal deviates more than 60 degrees from the position's average are treated as a real crease and kept sharp.\nNOTE: This will modify the exported mesh",
-	   default = False)
-	useBlenderMaterialName : BoolProperty(
-	   name = "Use Blender Material Names",
-	   description = "If left unchecked, the exporter will get the material names to be used from the end of each object name. For example, if a mesh is named LOD_0_Group_0_Sub_0__Shirts_Mat, the material name is Shirts_Mat. If this option is enabled, the material name will instead be taken from the first material assigned to the object",
-	   default = False)
-	preserveBoneMatrices : BoolProperty(
-	   name = "Preserve Bone Matrices",
-	   description = "Export using the original matrices of the imported bones. Note that this option only applies armatures imported with this addon. Any newly added bones will have new matrices calculated",
-	   default = False)
-	exportBoundingBoxes : BoolProperty(
-	   name = "Export Bounding Boxes",
-	   description = "Exports the original bounding boxes from the \"Import Bounding Boxes\" import option. New bounding boxes will be generated for any bones that do not have them",
-	   default = False)
+	preserveSharpEdges : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["preserveSharpEdges"])
+	weldSeamNormals : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["weldSeamNormals"])
+	useBlenderMaterialName : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["useBlenderMaterialName"])
+	preserveBoneMatrices : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["preserveBoneMatrices"])
+	exportBoundingBoxes : BoolProperty(**MESH_EXPORT_BOOL_KWARGS["exportBoundingBoxes"])
 	exportMDF : BoolProperty(
 	   name = "Export MDF",
 	   description = "Exports MDF file after the mesh is exported, if an MDF collection exists in the scene collection",
@@ -625,7 +600,7 @@ class ExportREMesh(Operator, ExportHelper):
 		mdfRow.prop(self, "exportMDFExcludeUnused")
 
 	def execute(self, context):
-		options = {"targetCollection":self.targetCollection,"selectedOnly":self.selectedOnly,"exportAllLODs":self.exportAllLODs,"exportBlendShapes":self.exportBlendShapes,"rotate90":self.rotate90,"useBlenderMaterialName":self.useBlenderMaterialName,"preserveBoneMatrices":self.preserveBoneMatrices,"exportBoundingBoxes":self.exportBoundingBoxes,"autoSolveRepeatedUVs":self.autoSolveRepeatedUVs,"preserveSharpEdges":self.preserveSharpEdges,"weldSeamNormals":self.weldSeamNormals}
+		options = {key: getattr(self, key) for key in MESH_EXPORT_OPTION_KEYS}
 		meshVersion = parseFileVersion(self.filepath, None)
 		if meshVersion is None:
 			self.report({"INFO"},"Mesh file path is missing number extension. Cannot export.")
@@ -691,11 +666,12 @@ class ExportREMesh(Operator, ExportHelper):
 					else:
 						self.report({"WARNING"},"RE MDF export failed. See Window > Toggle System Console for info on how to fix it.")
 		
-		if bpy.context.scene.re_mdf_toolpanel.modDirectory == "":
-			setModDirectoryFromFilePath(self.filepath)
+		if success:
+			if bpy.context.scene.re_mdf_toolpanel.modDirectory == "":
+				setModDirectoryFromFilePath(self.filepath)
 
 		toggleConsole()
-		return {"FINISHED"}
+		return {"FINISHED"} if success else {"CANCELLED"}
 
 class _InvokeFileSelect:
 	"""invoke for the plain multi-file importers: run immediately on a drag-drop
@@ -761,10 +737,10 @@ class ExportREMDF(bpy.types.Operator, ExportHelper):
 	   update = update_targetMDFCollection)
 	filter_glob: StringProperty(default="*.mdf2*", options={'HIDDEN'})
 	def invoke(self, context, event):
-		gameVersion = gameNameMDFVersionDict.get(context.scene.re_mdf_toolpanel.activeGame, None)
+		mdfVersion = mdfVersionForGame(context.scene.re_mdf_toolpanel.activeGame, default=None)
 		mdfCollection = bpy.data.collections.get(self.targetCollection, None)
 		setExportDefaults(self, "~MDFFILEPATH", ".mdf2", context.scene.re_mdf_toolpanel.mdfCollection,
-		                 versionExtension(gameVersion),
+		                 versionExtension(mdfVersion),
 		                 sourceVersionExtension(mdfCollection, "~MDFFILEPATH", filenameExtensions(self)))
 		context.window_manager.fileselect_add(self)
 		return {'RUNNING_MODAL'}
@@ -864,18 +840,12 @@ class ExportREFBXSkel(bpy.types.Operator, ExportHelper):
 		if self.targetArmature in bpy.data.objects:
 			obj = bpy.data.objects[self.targetArmature]
 			if not obj.type == "ARMATURE":
-				row = layout.row()
-				row.alert=True
-				row.label(icon = "ERROR",text="Object is not an armature.")
+				_drawInvalidCollection(layout, "Object is not an armature.")
 		elif self.targetArmature == "":
-			row = layout.row()
-			row.alert=True
-			row.label(icon = "ERROR",text="No armature is selected.")
+			_drawInvalidCollection(layout, "No armature is selected.")
 			
 		else:
-			row = layout.row()
-			row.label(icon="ERROR",text="Armature doesn't exist.")
-			row.alert=True
+			_drawInvalidCollection(layout, "Armature doesn't exist.")
 	
 	def execute(self, context):
 		success = exportFBXSkelFile(self.filepath,self.targetArmature)

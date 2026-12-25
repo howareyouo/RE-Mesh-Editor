@@ -22,141 +22,101 @@ c_uint32 = ctypes.c_uint32
 c_uint8 = ctypes.c_uint8
 
 
-class ContentFlagsA_bits(ctypes.LittleEndianStructure):
-	_fields_ = [
-		("isSkinning", c_uint8, 1),
-		("hasJoint", c_uint8, 1),
-		("hasBlendShape", c_uint8, 1),
-		("hasVertexGroup", c_uint8, 1),
-		("quadEnable", c_uint8, 1),
-		("streamingBVH", c_uint8, 1),
-		("hasTertiaryUV", c_uint8, 1),
-		("hasVertexColor", c_uint8, 1),
-	]
+def _makeFlagUnion(name, fields, wordType, groupAttr="flags"):
+	"""Build (bitsStruct, unionType) for a LittleEndianStructure bitfield + scalar union."""
+	bitsType = type(name + "_bits", (ctypes.LittleEndianStructure,), {"_fields_": fields})
+	scalarName = "asUInt" + str(ctypes.sizeof(wordType) * 8)
+	unionType = type(name, (ctypes.Union,), {
+		"_anonymous_": (groupAttr,),
+		"_fields_": [(groupAttr, bitsType), (scalarName, wordType)],
+	})
+	return bitsType, unionType
 
 
-class ContentFlagsA(ctypes.Union):
-	_anonymous_ = ("flags",)
-	_fields_ = [
-		("flags", ContentFlagsA_bits),
-		("asUInt8", c_uint8)
-	]
+ContentFlagsA_bits, ContentFlagsA = _makeFlagUnion("ContentFlagsA", [
+	("isSkinning", c_uint8, 1),
+	("hasJoint", c_uint8, 1),
+	("hasBlendShape", c_uint8, 1),
+	("hasVertexGroup", c_uint8, 1),
+	("quadEnable", c_uint8, 1),
+	("streamingBVH", c_uint8, 1),
+	("hasTertiaryUV", c_uint8, 1),
+	("hasVertexColor", c_uint8, 1),
+], c_uint8)
 
 
-class ContentFlagsB_bits(ctypes.LittleEndianStructure):
-	_fields_ = [
-		("solvedOffset", c_uint8, 1),
-		("bufferCount", c_uint8, 3),
-		("useRayTracingVertexAnimation", c_uint8, 1),
-		("useSDF", c_uint8, 1),
-		("enableRebraiding", c_uint8, 2),
-	]
+ContentFlagsB_bits, ContentFlagsB = _makeFlagUnion("ContentFlagsB", [
+	("solvedOffset", c_uint8, 1),
+	("bufferCount", c_uint8, 3),
+	("useRayTracingVertexAnimation", c_uint8, 1),
+	("useSDF", c_uint8, 1),
+	("enableRebraiding", c_uint8, 2),
+], c_uint8)
 
 
-class ContentFlagsB(ctypes.Union):
-	_anonymous_ = ("flags",)
-	_fields_ = [
-		("flags", ContentFlagsB_bits),
-		("asUInt8", c_uint8)
-	]
+# Shared 16 scale bits (bits 16-31) for MHWILDS and RE9 cluster flags:
+# scaleBit5/6/7 and scaleBit14/15: Setting to 1 makes model disappear.
+# scaleBit8 and scaleBit16: Setting to 0 makes model disappear (files that have it set to 0
+# have flags that make no sense). scaleBit13: Don't know what this is doing but it murders FPS if true.
+_MESHLET_SCALE_BITS = [(f"scaleBit{i}", c_uint8, 1) for i in range(1, 17)]
 
 
-class ClusterFlagsMHWILDS_bits(ctypes.LittleEndianStructure):
-	_fields_ = [
-		("isMeshletCompressedNormal", c_uint8, 1),
-		("isMeshletCompressedTexcoord1", c_uint8, 1),
-		("isMeshletCompressedTexcoord2", c_uint8, 1),
-		("isMeshletCompressedTexcoord3", c_uint8, 1),
-		("isMeshletCompressedVertexColor", c_uint8, 1),
-		("isMeshletCompressedSkinned", c_uint8, 1),
-		("isMeshletNoTangent", c_uint8, 1),
-		("Reserved", c_uint8, 1),
+ClusterFlagsMHWILDS_bits, ClusterFlagsMHWILDS = _makeFlagUnion("ClusterFlagsMHWILDS", [
+	("isMeshletCompressedNormal", c_uint8, 1),
+	("isMeshletCompressedTexcoord1", c_uint8, 1),
+	("isMeshletCompressedTexcoord2", c_uint8, 1),
+	("isMeshletCompressedTexcoord3", c_uint8, 1),
+	("isMeshletCompressedVertexColor", c_uint8, 1),
+	("isMeshletCompressedSkinned", c_uint8, 1),
+	("isMeshletNoTangent", c_uint8, 1),
+	("Reserved", c_uint8, 1),
 
-		("isMeshletUseVertexColor", c_uint8, 1),
-		("isMeshletUseTexcoord2", c_uint8, 1),
-		("isMeshletUseTexcoord3", c_uint8, 1),
-		("isMeshletUseSkinned", c_uint8, 1),
-		("use32BitPos", c_uint8, 1),
-		("use24BitPos", c_uint8, 1),
-		("unkn14", c_uint8, 1),
-		("hasTangentBitsBlock", c_uint8, 1),
-
-		("scaleBit1", c_uint8, 1),
-		("scaleBit2", c_uint8, 1),
-		("scaleBit3", c_uint8, 1),
-		("scaleBit4", c_uint8, 1),
-		("scaleBit5", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit6", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit7", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit8", c_uint8, 1),
-		# Setting to 0 makes model disappear, files that have it set to 0 have flags that make no sense
-
-		("scaleBit9", c_uint8, 1),
-		("scaleBit10", c_uint8, 1),
-		("scaleBit11", c_uint8, 1),
-		("scaleBit12", c_uint8, 1),
-		("scaleBit13", c_uint8, 1),  # Don't know what this is doing but it murders FPS if true
-		("scaleBit14", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit15", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit16", c_uint8, 1),  # Setting to 0 makes model disappear
-	]
+	("isMeshletUseVertexColor", c_uint8, 1),
+	("isMeshletUseTexcoord2", c_uint8, 1),
+	("isMeshletUseTexcoord3", c_uint8, 1),
+	("isMeshletUseSkinned", c_uint8, 1),
+	("use32BitPos", c_uint8, 1),
+	("use24BitPos", c_uint8, 1),
+	("unkn14", c_uint8, 1),
+	("hasTangentBitsBlock", c_uint8, 1),
+] + _MESHLET_SCALE_BITS, c_uint32)
 
 
-class ClusterFlagsMHWILDS(ctypes.Union):
-	_anonymous_ = ("flags",)
-	_fields_ = [
-		("flags", ClusterFlagsMHWILDS_bits),
-		("asUInt32", c_uint32)
-	]
+ClusterFlagsRE9_bits, ClusterFlagsRE9 = _makeFlagUnion("ClusterFlagsRE9", [
+	("isMeshletCompressedNormal", c_uint8, 1),
+	("isMeshletCompressedTexcoord1", c_uint8, 1),
+	("isMeshletCompressedTexcoord2", c_uint8, 1),
+	("isMeshletCompressedTexcoord3", c_uint8, 1),
+	("isMeshletCompressedVertexColor", c_uint8, 1),
+	("isMeshletNoTangent", c_uint8, 1),
+	("isMeshletUseSkinned", c_uint8, 1),
+	("isMeshletCompressedSkinned", c_uint8, 1),
+
+	("isMeshletUseVertexColor", c_uint8, 1),
+	("isMeshletUseTexcoord2", c_uint8, 1),
+	("isMeshletUseTexcoord3", c_uint8, 1),
+	("isMeshletUseSkinnedNot", c_uint8, 1),
+	("use32BitPos", c_uint8, 1),
+	("use24BitPos", c_uint8, 1),
+	("unkn14", c_uint8, 1),
+	("hasTangentBitsBlock", c_uint8, 1),
+] + _MESHLET_SCALE_BITS, c_uint32)
 
 
-class ClusterFlagsRE9_bits(ctypes.LittleEndianStructure):
-	_fields_ = [
-		("isMeshletCompressedNormal", c_uint8, 1),
-		("isMeshletCompressedTexcoord1", c_uint8, 1),
-		("isMeshletCompressedTexcoord2", c_uint8, 1),
-		("isMeshletCompressedTexcoord3", c_uint8, 1),
-		("isMeshletCompressedVertexColor", c_uint8, 1),
-		("isMeshletNoTangent", c_uint8, 1),
-		("isMeshletUseSkinned", c_uint8, 1),
-		("isMeshletCompressedSkinned", c_uint8, 1),
+_FILE_U64_NAMES_WILDS = (
+	"unknOffset0", "unknOffset1", "gpuMeshletOffset",
+	"unknOffset2", "meshletLayoutOffset", "meshletBVHOffset", "meshletPartsOffset",
+	"unknOffset3", "unknOffset4", "unknOffset5", "unknOffset6", "unknOffset7",
+	"unknOffset8", "materialNameRemapOffset", "unknOffset9", "unknOffset10",
+	"stringTableOffset", "streamingChunkOffset",
+)
 
-		("isMeshletUseVertexColor", c_uint8, 1),
-		("isMeshletUseTexcoord2", c_uint8, 1),
-		("isMeshletUseTexcoord3", c_uint8, 1),
-		("isMeshletUseSkinnedNot", c_uint8, 1),
-		("use32BitPos", c_uint8, 1),
-		("use24BitPos", c_uint8, 1),
-		("unkn14", c_uint8, 1),
-		("hasTangentBitsBlock", c_uint8, 1),
-
-		("scaleBit1", c_uint8, 1),
-		("scaleBit2", c_uint8, 1),
-		("scaleBit3", c_uint8, 1),
-		("scaleBit4", c_uint8, 1),
-		("scaleBit5", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit6", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit7", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit8", c_uint8, 1),
-		# Setting to 0 makes model disappear, files that have it set to 0 have flags that make no sense
-
-		("scaleBit9", c_uint8, 1),
-		("scaleBit10", c_uint8, 1),
-		("scaleBit11", c_uint8, 1),
-		("scaleBit12", c_uint8, 1),
-		("scaleBit13", c_uint8, 1),  # Don't know what this is doing but it murders FPS if true
-		("scaleBit14", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit15", c_uint8, 1),  # Setting to 1 makes model disappear
-		("scaleBit16", c_uint8, 1),  # Setting to 0 makes model disappear
-	]
-
-
-class ClusterFlagsRE9(ctypes.Union):
-	_anonymous_ = ("flags",)
-	_fields_ = [
-		("flags", ClusterFlagsRE9_bits),
-		("asUInt32", c_uint32)
-	]
+_FILE_U64_NAMES_PRE = (
+	"unknOffset0", "unknOffset1", "meshletLayoutOffset", "meshletBVHOffset", "meshletPartsOffset",
+	"unknOffset2", "unknOffset3", "unknOffset4", "unknOffset5", "unknOffset6", "unknOffset7",
+	"materialNameRemapOffset", "unknOffset8", "unknOffset9", "stringTableOffset",
+	"unknOffset10", "streamingChunkOffset", "gpuMeshletOffset",
+)
 
 
 class FileHeader():
@@ -203,25 +163,8 @@ class FileHeader():
 			self.stringCount = read_ushort(file)
 			self.contentFlagsA.asUInt8 = read_ubyte(file)
 			self.contentFlagsB.asUInt8 = read_ubyte(file)
-			self.unknOffset0 = read_uint64(file)
-			self.unknOffset1 = read_uint64(file)
-			self.gpuMeshletOffset = read_uint64(file)
-
-			self.unknOffset2 = read_uint64(file)
-			self.meshletLayoutOffset = read_uint64(file)
-			self.meshletBVHOffset = read_uint64(file)
-			self.meshletPartsOffset = read_uint64(file)
-			self.unknOffset3 = read_uint64(file)
-			self.unknOffset4 = read_uint64(file)
-			self.unknOffset5 = read_uint64(file)
-			self.unknOffset6 = read_uint64(file)
-			self.unknOffset7 = read_uint64(file)
-			self.unknOffset8 = read_uint64(file)
-			self.materialNameRemapOffset = read_uint64(file)
-			self.unknOffset9 = read_uint64(file)
-			self.unknOffset10 = read_uint64(file)
-			self.stringTableOffset = read_uint64(file)
-			self.streamingChunkOffset = read_uint64(file)
+			for attr in _FILE_U64_NAMES_WILDS:
+				setattr(self, attr, read_uint64(file))
 
 		else:
 			self.contentFlagsA.asUInt8 = read_ubyte(file)
@@ -229,24 +172,8 @@ class FileHeader():
 			self.pad = read_ushort(file)
 			self.stringCount = read_ushort(file)
 			self.pad2 = read_ushort(file)
-			self.unknOffset0 = read_uint64(file)
-			self.unknOffset1 = read_uint64(file)
-			self.meshletLayoutOffset = read_uint64(file)
-			self.meshletBVHOffset = read_uint64(file)
-			self.meshletPartsOffset = read_uint64(file)
-			self.unknOffset2 = read_uint64(file)
-			self.unknOffset3 = read_uint64(file)
-			self.unknOffset4 = read_uint64(file)
-			self.unknOffset5 = read_uint64(file)
-			self.unknOffset6 = read_uint64(file)
-			self.unknOffset7 = read_uint64(file)
-			self.materialNameRemapOffset = read_uint64(file)
-			self.unknOffset8 = read_uint64(file)
-			self.unknOffset9 = read_uint64(file)
-			self.stringTableOffset = read_uint64(file)
-			self.unknOffset10 = read_uint64(file)
-			self.streamingChunkOffset = read_uint64(file)
-			self.gpuMeshletOffset = read_uint64(file)
+			for attr in _FILE_U64_NAMES_PRE:
+				setattr(self, attr, read_uint64(file))
 		self.sdfPathOffset = read_uint64(file)
 		currentPos = file.tell()
 		if self.sdfPathOffset != 0:
@@ -268,7 +195,7 @@ class MeshletHeader():
 		self.maxAABB = (0.0, 0.0, 0.0)
 		self.validLodBits = 0
 		self.lodClustersOffset = [0, 0, 0, 0, 0, 0, 0, 0]
-		self.lodFactor = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+		self.lodFactor = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 		self.bindlessGeometryOffset = [0, 0, 0, 0, 0, 0, 0, 0]
 
 	def read(self, file):
@@ -279,12 +206,9 @@ class MeshletHeader():
 		self.undefined = read_ubyte(file)
 		self.maxAABB = (read_float(file), read_float(file), read_float(file))
 		self.validLodBits = read_uint(file)
-		self.lodClustersOffset = [read_uint(file), read_uint(file), read_uint(file), read_uint(file),
-		                          read_uint(file), read_uint(file), read_uint(file), read_uint(file)]
-		self.lodFactor = [read_float(file), read_float(file), read_float(file), read_float(file),
-		                  read_float(file), read_float(file), read_float(file), read_float(file)]
-		self.bindlessGeometryOffset = [read_uint(file), read_uint(file), read_uint(file), read_uint(file),
-		                               read_uint(file), read_uint(file), read_uint(file), read_uint(file)]
+		self.lodClustersOffset = [read_uint(file) for _ in range(8)]
+		self.lodFactor = [read_float(file) for _ in range(8)]
+		self.bindlessGeometryOffset = [read_uint(file) for _ in range(8)]
 
 	def write(self, file):
 		raise NotImplementedError("MPLY MeshletHeader write is not implemented")
@@ -317,8 +241,8 @@ class MeshletLayout():
 		raise NotImplementedError("MPLY MeshletLayout write is not implemented")
 
 
-class MeshletCompactedClusterHeaderBitField_bits(ctypes.LittleEndianStructure):
-	_fields_ = [
+MeshletCompactedClusterHeaderBitField_bits, MeshletCompactedClusterHeaderBitField = _makeFlagUnion(
+	"MeshletCompactedClusterHeaderBitField", [
 		("vertexCount", c_uint64, 8),
 		("indexCount", c_uint64, 9),
 		("no_rt", c_uint64, 1),
@@ -329,16 +253,7 @@ class MeshletCompactedClusterHeaderBitField_bits(ctypes.LittleEndianStructure):
 		("materialId", c_uint64, 8),
 		("partsId", c_uint64, 8),
 		("aabbCenterOffset", c_uint64, 24),
-
-	]
-
-
-class MeshletCompactedClusterHeaderBitField(ctypes.Union):
-	_anonymous_ = ("fields",)
-	_fields_ = [
-		("fields", MeshletCompactedClusterHeaderBitField_bits),
-		("asUInt64", c_uint64)
-	]
+	], c_uint64, groupAttr="fields")
 
 
 class MeshletCompactedClusterHeader():
@@ -600,6 +515,7 @@ class ClusterInfo():
 		file.seek(getPaddedPos(file.tell(), 4))
 		if self.bitFlag.flags.isMeshletNoTangent:
 			if self.bitFlag.flags.isMeshletCompressedNormal:
+				# Compressed streams store one record per cluster: read 4B once and replicate in memory
 				self.normalBuffer = file.read(4) * self.vertexCount
 			else:
 				self.normalBuffer = file.read(self.vertexCount * 4)

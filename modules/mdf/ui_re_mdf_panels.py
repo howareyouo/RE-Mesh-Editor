@@ -5,7 +5,7 @@ from bpy.types import (
 )
 from ..blender_utils import MDF_MATERIAL_TYPE, findMeshCollectionForMDF
 from ..mesh.material_name import getMaterialNameReplacePlan, iterMeshesUsingMaterialName
-from ..game_versions import getMDFVersionToGameName
+from ..game_versions import mdfVersionForGame
 
 
 #Renames the "Find and Replace Material Names" panel lists before it switches to "...and N more."
@@ -17,7 +17,7 @@ def getActiveMaterialMDFVersion(context):
 	obj = context.active_object
 	if obj == None:
 		return -1
-	return getMDFVersionToGameName(obj.re_mdf_material.gameName)
+	return mdfVersionForGame(obj.re_mdf_material.gameName)
 
 
 class OBJECT_PT_MDFObjectModePanel(Panel):

@@ -6,7 +6,6 @@ from ..gen_functions import read_uint, read_int, read_uint64,\
     write_uint, write_int, write_uint64,\
     write_ushort, write_ubyte
 from ..gdeflate.gdeflate import GDeflate
-from ..game_versions import gameNameToTexVersionDict
 from .format_ops import packetSizeData
 from .enums.tex_format_enum import texFormatToDXGIStringDict
 from . import tex_math as tmath
@@ -30,9 +29,6 @@ def _getGDeflateDecompressor():
     return _gdeflateDecompressor
 
 
-
-def getTexVersionFromGameName(gameName):
-    return gameNameToTexVersionDict.get(gameName, -1)
 
 
 class TexHeader():

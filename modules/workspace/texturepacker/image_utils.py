@@ -71,7 +71,6 @@ def _preparePlaceholderImage(imageName, imageXRes, imageYRes, isData, colorspace
 
 
 def generatePlaceholderMaps(textureSetName,imageXRes,imageYRes,useExistingBakes,bakeDir,fileExtension):
-    import bpy
     print(f"Texture Set: {textureSetName}")
     print(f"Resolution: {imageXRes}x{imageYRes}\n")
     print("Generating Placeholder Textures...")

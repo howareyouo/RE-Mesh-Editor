@@ -24,7 +24,7 @@ from .modules.mesh import blender_re_mesh_name_sync
 
 
 #mdf
-from .modules.game_versions import gameNameMDFVersionDict
+from .modules.game_versions import MDF_FILE_VERSIONS
 from .modules.mdf.blender_re_mdf_texture_files import registerUndoHandlers, unregisterUndoHandlers
 from .modules.mdf.ui_re_mdf_panels import classes as mdfPanelClasses
 from .modules.mdf.re_mdf_propertyGroups import classes as mdfPropertyGroupClasses
@@ -113,7 +113,7 @@ meshExtensionsString = "".join(f".{str(v)};" for v in meshFileVersionToGameNameD
 MESH_FH_drag_import = make_file_handler(
 	"MESH_FH_drag_import", "File handler for RE Mesh importing",
 	"re_mesh.importfile", meshExtensionsString)
-mdfExtensionsString = "".join(f".{str(v)};" for v in gameNameMDFVersionDict.keys() if isinstance(v, int))
+mdfExtensionsString = "".join(f".{str(v)};" for v in MDF_FILE_VERSIONS)
 MDF_FH_drag_import = make_file_handler(
 	"MDF_FH_drag_import", "File handler for RE MDF importing",
 	"re_mdf.importfile", mdfExtensionsString)
@@ -173,7 +173,7 @@ def register():
 	
 	
 	#REGISTER PROPERTY GROUP PROPERTIES
-	bpy.types.WindowManager.enableModFileTracking = bpy.props.BoolProperty(default=False)
+	bpy.types.WindowManager.enableModFileTracking = BoolProperty(default=False)
 	bpy.types.Scene.re_mdf_toolpanel = PointerProperty(type=MDFToolPanelPropertyGroup)
 	bpy.types.Scene.re_modworkspace_toolpanel = PointerProperty(type=ModWorkspaceToolPanelPropertyGroup)
 	bpy.types.Object.re_mdf_material = PointerProperty(type=MDFMaterialPropertyGroup)

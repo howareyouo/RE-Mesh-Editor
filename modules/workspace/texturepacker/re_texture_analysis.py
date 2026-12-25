@@ -44,122 +44,63 @@ def analyzeMaterial(material,presetList,gameName,meshCollectionName = "newModel.
 	#TODO add more criteria
 	
 	lowerMeshCollectionName = meshCollectionName.lower()
-	if lowerMeshCollectionName.startswith("wp"):
-		lowPriorityKeywords.add("weapon")
-	if lowerMeshCollectionName.startswith("it"):
-		lowPriorityKeywords.add("weapon")
-	elif lowerMeshCollectionName.startswith("ch"):
-		lowPriorityKeywords.add("character")
-	elif lowerMeshCollectionName.startswith("pl"):
-		lowPriorityKeywords.add("character")
-	elif lowerMeshCollectionName.startswith("em"):
-		lowPriorityKeywords.add("character")
-	elif lowerMeshCollectionName.startswith("sm"):
-		lowPriorityKeywords.add("stage")
-	elif lowerMeshCollectionName.startswith("st"):
-		lowPriorityKeywords.add("stage")
-	elif lowerMeshCollectionName.startswith("gm"):
-		lowPriorityKeywords.add("stage")
-	
-	
-	
+	prefixCategory = {
+		"wp": "weapon", "it": "weapon",
+		"ch": "character", "pl": "character", "em": "character",
+		"sm": "stage", "st": "stage", "gm": "stage",
+	}.get(lowerMeshCollectionName[:2])
+	if prefixCategory is not None:
+		lowPriorityKeywords.add(prefixCategory)
+
 	nameList = [material.name.lower()] + imageNameList
-	
+
+	highPriorityRules = (
+		(("body", "skin"), "skin"),
+		(("lens",), "eye lens"),
+		(("eyebrow", "eyelash", "fur", "hair"), "hair"),
+		(("head", "face"), "face"),
+		(("decal", "blend", "shadow", "tearline"), "decal"),
+	)
+	midPriorityRules = (
+		(("_emi", "emit"), "emissive"),
+	)
 	eyeIgnoreKeywords = ("eyebrow","eyelash","eyeshadow","eyeblend","lens")
 	for name in nameList:
-		if "body" in name:
-			highPriorityKeywords.add("skin")
-		if "skin" in name:
-			highPriorityKeywords.add("skin")
+		for needles, category in highPriorityRules:
+			if any(needle in name for needle in needles):
+				highPriorityKeywords.add(category)
 		if "eye" in name and not any(string in name for string in eyeIgnoreKeywords):
 			highPriorityKeywords.add("eye")
-		if "lens" in name:
-			highPriorityKeywords.add("eye lens")
-		if "eyebrow" in name:
-			highPriorityKeywords.add("hair")
-		if "eyelash" in name:
-			highPriorityKeywords.add("hair")
-		if "fur" in name:
-			highPriorityKeywords.add("hair")
-		if "hair" in name:
-			highPriorityKeywords.add("hair")
-		if "head" in name:
-			highPriorityKeywords.add("face")
-		if "face" in name:
-			highPriorityKeywords.add("face")
-		#if "fur" in name:
-		#	highPriorityKeywords.add("fur")
-		if "decal" in name:
-			highPriorityKeywords.add("decal")
-		if "blend" in name:
-			highPriorityKeywords.add("decal")
-		if "shadow" in name:
-			highPriorityKeywords.add("decal")
-		if "tearline" in name:
-			highPriorityKeywords.add("decal")
 		if name.endswith("dec"):
 			highPriorityKeywords.add("decal")
-		
-		if "_emi" in name:
-			midPriorityKeywords.add("emissive")
-		if "emit" in name:
-			midPriorityKeywords.add("emissive")
-		#if "_emissive" in name:
-		#	midPriorityKeywords.add("emissive")
-		#if "_emission" in name:
-		#	midPriorityKeywords.add("emissive")
-	
-	
-			
-	#Decide preset based on which keywords it matches
+		for needles, category in midPriorityRules:
+			if any(needle in name for needle in needles):
+				midPriorityKeywords.add(category)
+
+	#Decide preset based on which keywords it matches; keep presetNameList iteration so
+	#duplicate preset basenames accumulate score identically to the original loop.
+	weightedKeywords = ((3, highPriorityKeywords), (2, midPriorityKeywords), (1, lowPriorityKeywords))
 	for presetName in presetNameList:
 		lowerPresetName = presetName.lower()
-		for keyword in highPriorityKeywords:
-			if keyword in lowerPresetName:
-				presetNameDict[presetName]["score"] += 3
-				
-		for keyword in midPriorityKeywords:
-			if keyword in lowerPresetName:
-				presetNameDict[presetName]["score"] += 2
-		
-		for keyword in lowPriorityKeywords:
-			if keyword in lowerPresetName:
-				presetNameDict[presetName]["score"] += 1
-	
-	#Add tuple of score and preset to list to determine highest value
-	priorityList = []
-	for presetName in presetNameDict:
-		priorityList.append((presetName,presetNameDict[presetName]["score"]))
-	
-	priorityList.sort(key = lambda i: i[1],reverse = True)
-	outputPreset = None
-	if not priorityList:
-		print(f"No preset matched for material {material.name}, skipping preset selection.")
-		matInfoDict["imageXRes"] = imageXRes
-		matInfoDict["imageYRes"] = imageYRes
-		matInfoDict["materialPreset"] = None
-		matInfoDict["uv2AOBake"] = False
-		return matInfoDict
-	highestScore = priorityList[0][1]
-	#Sort the list by preset name length
-	#This makes the entries with the same score get decided by the less specific preset (ex: Weapon instead of Weapon Emissive)
-	priorityList.sort(key = lambda i: len(i[0]))
-	for entry in priorityList:
-		if entry[1] == highestScore:
-			outputPreset = presetNameDict[entry[0]]["path"]
-			break
-	
-	#Debug
-	#print(material.name)
-	#print(highPriorityKeywords | midPriorityKeywords | lowPriorityKeywords)
-	#print(priorityList)
-	#print()
-	
+		presetNameDict[presetName]["score"] += sum(
+			weight for weight, keywords in weightedKeywords
+			for keyword in keywords if keyword in lowerPresetName)
+
+	priorityList = [(presetName, presetNameDict[presetName]["score"]) for presetName in presetNameDict]
 	matInfoDict["imageXRes"] = imageXRes
 	matInfoDict["imageYRes"] = imageYRes
-	matInfoDict["materialPreset"] = outputPreset
 	matInfoDict["uv2AOBake"] = False#TODO Enable for hair in games like dmc 5
-	
+	if not priorityList:
+		print(f"No preset matched for material {material.name}, skipping preset selection.")
+		matInfoDict["materialPreset"] = None
+		return matInfoDict
+
+	highestScore = max(score for _, score in priorityList)
+	#Equal top scores are decided by the less specific preset name (ex: Weapon before Weapon Emissive);
+	#min() keeps original preset insertion order for equal-length ties like stable sort did.
+	candidates = [name for name, score in priorityList if score == highestScore]
+	shortestName = min(candidates, key=len)
+	matInfoDict["materialPreset"] = presetNameDict[shortestName]["path"]
 	return matInfoDict
 
 def analyzePreset(presetPath):#Determine the best preset to use for material conversion,returns dict containing material settings to apply
@@ -201,10 +142,10 @@ def analyzePreset(presetPath):#Determine the best preset to use for material con
 			_presetDictCache[presetPath] = presetDict
 
 	for entry in presetDict["Texture Bindings"]:
-		if entry["Texture Type"] in texTypeWhitelist:
-			if entry["Texture Type"] in texBindingTypeDict:
-				texInfoDict[entry["Texture Type"]] = texBindingTypeDict[entry["Texture Type"]]
-				print(f"Binding: " + entry["Texture Type"] +": "+texBindingTypeDict[entry["Texture Type"]])
+		texType = entry["Texture Type"]
+		if texType in texTypeWhitelist and texType in texBindingTypeDict:
+			texInfoDict[texType] = texBindingTypeDict[texType]
+			print("Binding: " + texType + ": " + texBindingTypeDict[texType])
 	return texInfoDict
 
 _texTypeWhitelist = None

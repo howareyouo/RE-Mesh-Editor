@@ -2,6 +2,8 @@ import bpy
 
 from bpy.types import Panel
 
+from ..blender_utils import SFUR_ENTRY_TYPE
+
 
 class OBJECT_PT_SFurObjectModePanel(Panel):
 	bl_label = "RE SFur Tools"
@@ -43,7 +45,7 @@ class OBJECT_PT_SFurEntryPanel(Panel):
 	def poll(self,context):
 		
 		obj = context.active_object if context else None
-		return (obj is not None and obj.mode == "OBJECT" and obj.get("~TYPE",None) == "RE_SFUR_ENTRY" and not "HIDE_RE_MDF_EDITOR_PANEL" in context.scene)
+		return (obj is not None and obj.mode == "OBJECT" and obj.get("~TYPE",None) == SFUR_ENTRY_TYPE and not "HIDE_RE_MDF_EDITOR_PANEL" in context.scene)
 
 	def draw(self, context):
 		layout = self.layout

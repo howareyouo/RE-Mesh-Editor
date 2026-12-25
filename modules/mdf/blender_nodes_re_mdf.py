@@ -1,8 +1,7 @@
 import bpy
 import os
 from .mdf_value import is_color_prop,flipSF6CustomizeValues
-from .blender_re_mesh_mdf import albedoTypeSet
-from .node_factories import addMathNode, addMixColorNode, addSeparateColor
+from .node_factories import addMathNode, addMixColorNode, addSeparateColor, albedoTypeSet, applyPropValueToNode
 from .node_factories import MIX_A_INPUT, MIX_B_INPUT, MIX_FACTOR_INPUT, MIX_RESULT_OUTPUT
 from ..blender_utils import setImageColorSpace
 
@@ -93,7 +92,7 @@ def getBentNormalNodeGroup(nodeTree):
 		nodes = nodeGroup.nodes
 		links = nodeGroup.links
 		addNodeGroupSockets(nodeGroup,
-			[("Color","NodeSocketColor","NodeSocketFloat"),("Alpha","NodeSocketFloat")],
+			[("Color","NodeSocketColor"),("Alpha","NodeSocketFloat")],
 			[("Color","NodeSocketColor"),("Roughness","NodeSocketFloat"),("BlueChannel","NodeSocketFloat")])
 		inNode = nodes.new('NodeGroupInput')
 		currentLoc = [300,0]
@@ -360,16 +359,12 @@ def addPropertyNode(prop,currentPos,node_tree):
 		if is_color_prop(prop.propName, prop.paramCount):
 			#RGBA Color
 			nodeGroup = getColorNodeGroup(node_tree)
-			nodeGroup.inputs["Color"].default_value = prop.propValue
-			nodeGroup.inputs["Alpha"].default_value = prop.propValue[3]
+			applyPropValueToNode(nodeGroup, "COLOR", prop.propValue)
 			propNode = nodeGroup
 		elif prop.paramCount > 1:
 			#Vec4
 			nodeGroup = getVec4NodeGroup(node_tree)
-			nodeGroup.inputs[0].default_value = prop.propValue[0]
-			nodeGroup.inputs[1].default_value = prop.propValue[1]
-			nodeGroup.inputs[2].default_value = prop.propValue[2]
-			nodeGroup.inputs[3].default_value = prop.propValue[3]
+			applyPropValueToNode(nodeGroup, "VEC4", prop.propValue)
 			propNode = nodeGroup
 		else:
 			propNode = node_tree.nodes.new("ShaderNodeValue")
@@ -555,7 +550,6 @@ def addImageNode(nodeTree,textureType,imageList,texturePath,currentPos):
 
 def _newALB(nodeTree,textureType,matInfo,metallic,isDielectric):
 	imageNode = nodeTree.nodes[textureType]
-	currentPos = [imageNode.location[0]+300,imageNode.location[1]]
 	matInfo["albedoNodeLayerGroup"].addMixLayer(imageNode.outputs["Color"])
 	if metallic:
 		matInfo["metallicNodeLayerGroup"].addMixLayer(imageNode.outputs["Alpha"])
@@ -569,8 +563,6 @@ def newALBMNode (nodeTree,textureType,matInfo):
 	return _newALB(nodeTree,textureType,matInfo,True,False)
 def newALBANode (nodeTree,textureType,matInfo):
 	imageNode = nodeTree.nodes[textureType]
-	currentPos = [imageNode.location[0]+300,imageNode.location[1]]
-	
 	matInfo["albedoNodeLayerGroup"].addMixLayer(imageNode.outputs["Color"],factorOutSocket = None,mixType = "MIX",mixFactor = 0.5)
 	isSF6Hair = (matInfo["gameName"] == "SF6" and any(x in matInfo["mmtrName"].lower() for x in [
 		"hair", "lash", "brow", "beard"
@@ -629,15 +621,11 @@ def newALBNode (nodeTree,textureType,matInfo):
 	return imageNode
 def newNRMRNode (nodeTree,textureType,matInfo):
 	imageNode = nodeTree.nodes[textureType]
-	currentPos = [imageNode.location[0]+300,imageNode.location[1]]
-	
 	matInfo["normalNodeLayerGroup"].addMixLayer(imageNode.outputs["Color"])
 	matInfo["roughnessNodeLayerGroup"].addMixLayer(imageNode.outputs["Alpha"])
 	return imageNode
 def newNRMNode (nodeTree,textureType,matInfo):
 	imageNode = nodeTree.nodes[textureType]
-	currentPos = [imageNode.location[0]+300,imageNode.location[1]]
-	
 	matInfo["normalNodeLayerGroup"].addMixLayer(imageNode.outputs["Color"])
 	return imageNode
 def newSF6StitchNode(nodeTree, imageNode, matInfo):
@@ -862,7 +850,6 @@ def newNAMNode (nodeTree,textureType,matInfo):
 		stitchConstrastNode = addPropertyNode(matInfo["mPropDict"]["Stitch_Contrast"], matInfo["currentPropPos"], nodeTree)
 		contrastAdjustNode = addMathNode(nodeTree.nodes, "ADD", location = addLoc(stitchConstrastNode,(300,0)))
 		nodeTree.links.new(stitchConstrastNode.outputs["Value"],contrastAdjustNode.inputs[0])
-		brightnessAdjustNode.inputs[1].default_value = 0.0
 		
 		
 		nodeTree.links.new(brightnessAdjustNode.outputs["Value"],brightConstrastNode.inputs["Bright"])
@@ -875,6 +862,15 @@ def newNAMNode (nodeTree,textureType,matInfo):
 		matInfo["normalNodeLayerGroup"].addMixLayer(stitchNormalRateNode.outputs["Value"],mixType = "MULTIPLY",mixFactor = 1.0)
 	
 	return imageNode
+
+def _wireDualUVToImage(nodeTree, imageNode, useUV2Node, UVMap1Node, UVMap2Node):
+	uvMappingGroupNode = getDualUVMappingNodeGroup(nodeTree)
+	uvMappingGroupNode.location = useUV2Node.location + Vector((300,0))
+	nodeTree.links.new(UVMap1Node.outputs["UV"],uvMappingGroupNode.inputs["UV1"])
+	nodeTree.links.new(UVMap2Node.outputs["UV"],uvMappingGroupNode.inputs["UV2"])
+	nodeTree.links.new(useUV2Node.outputs["Value"],uvMappingGroupNode.inputs["UseSecondaryUV"])
+	nodeTree.links.new(uvMappingGroupNode.outputs["Vector"],imageNode.inputs["Vector"])
+
 
 def newNRRTNode (nodeTree,textureType,matInfo):
 	imageNode = nodeTree.nodes[textureType]
@@ -940,14 +936,7 @@ def newNRRTNode (nodeTree,textureType,matInfo):
 			UVMap1Node = nodeTree.nodes.get("UVMap1Node")
 			UVMap2Node = nodeTree.nodes.get("UVMap2Node")
 			if UVMap1Node != None and UVMap2Node != None:
-				
-				
-				uvMappingGroupNode = getDualUVMappingNodeGroup(nodeTree)
-				uvMappingGroupNode.location = occlusionUV2Node.location + Vector((300,0))
-				nodeTree.links.new(UVMap1Node.outputs["UV"],uvMappingGroupNode.inputs["UV1"])
-				nodeTree.links.new(UVMap2Node.outputs["UV"],uvMappingGroupNode.inputs["UV2"])
-				nodeTree.links.new(occlusionUV2Node.outputs["Value"],uvMappingGroupNode.inputs["UseSecondaryUV"])
-				nodeTree.links.new(uvMappingGroupNode.outputs["Vector"],imageNode.inputs["Vector"])
+				_wireDualUVToImage(nodeTree, imageNode, occlusionUV2Node, UVMap1Node, UVMap2Node)
 				
 				
 				imageNodeUV2 = nodeTree.nodes.new('ShaderNodeTexImage')
@@ -1064,13 +1053,7 @@ def newCMMNode (nodeTree,textureType,matInfo):
 		UVMap2Node = nodeTree.nodes.get("UVMap2Node")
 		if UVMap1Node != None and UVMap2Node != None:
 			useSecondaryUVNode = addPropertyNode(matInfo["mPropDict"]["UseSecondaryUV_ColorLayer_MaskMap"], matInfo["currentPropPos"], nodeTree)
-			
-			uvMappingGroupNode = getDualUVMappingNodeGroup(nodeTree)
-			uvMappingGroupNode.location = useSecondaryUVNode.location + Vector((300,0))
-			nodeTree.links.new(UVMap1Node.outputs["UV"],uvMappingGroupNode.inputs["UV1"])
-			nodeTree.links.new(UVMap2Node.outputs["UV"],uvMappingGroupNode.inputs["UV2"])
-			nodeTree.links.new(useSecondaryUVNode.outputs["Value"],uvMappingGroupNode.inputs["UseSecondaryUV"])
-			nodeTree.links.new(uvMappingGroupNode.outputs["Vector"],imageNode.inputs["Vector"])
+			_wireDualUVToImage(nodeTree, imageNode, useSecondaryUVNode, UVMap1Node, UVMap2Node)
 	if "CMMSepNode" in nodeTree.nodes:
 		CMMSeparateNode = nodeTree.nodes["CMMSepNode"]
 	else:
@@ -1209,8 +1192,7 @@ def newCMASKNode (nodeTree,textureType,matInfo):
 	nodeTree.links.new(imageNode.outputs["Color"],CMaskSeparateNode.inputs["Color"])
 	
 	#Fix for imported SF6 materials, this shouldn't matter in game since it gets overriden by the cmd files
-	if matInfo["gameName"] != "SF6":
-		flipSF6CustomizeValues(list(matInfo["mPropDict"].values()), toGame=False)
+	flipSF6CustomizeValues(list(matInfo["mPropDict"].values()), toGame=False)
 	customizeEntries = [
 		("CustomizeColor_0",   "CustomizeColor",    "albedoNodeLayerGroup",   "Color"),
 		("CustomizeMetal_0",   "CustomizeRoughness", "roughnessNodeLayerGroup", "Value"),
@@ -1255,24 +1237,15 @@ def newATOSNode (nodeTree,textureType,matInfo):
 		isMaskAlpha = True
 	
 	
-	alphaUV2Node = None
-	occlusionUV2Node = None
-	cavityUV2Node = None
-	makeUV2Node = False
-	
-	if "Alpha_UseSecondaryUV" in matInfo["mPropDict"]:
-		makeUV2Node = True
-		alphaUV2Node = addPropertyNode(matInfo["mPropDict"]["Alpha_UseSecondaryUV"], matInfo["currentPropPos"], nodeTree)
-		
-	if "Occlusion_UseSecondaryUV" in matInfo["mPropDict"]:
-		makeUV2Node = True
-		occlusionUV2Node = addPropertyNode(matInfo["mPropDict"]["Occlusion_UseSecondaryUV"], matInfo["currentPropPos"], nodeTree)
-	elif "OcclusionMap_UseSecondaryUV" in matInfo["mPropDict"]:
-		makeUV2Node = True
-		occlusionUV2Node = addPropertyNode(matInfo["mPropDict"]["OcclusionMap_UseSecondaryUV"], matInfo["currentPropPos"], nodeTree)
-	if "Cavity_UseSecondaryUV" in matInfo["mPropDict"]:
-		makeUV2Node = True
-		cavityUV2Node = addPropertyNode(matInfo["mPropDict"]["Cavity_UseSecondaryUV"], matInfo["currentPropPos"], nodeTree)
+	def _addFirstProp(names):
+		for propName in names:
+			if propName in matInfo["mPropDict"]:
+				return addPropertyNode(matInfo["mPropDict"][propName], matInfo["currentPropPos"], nodeTree)
+		return None
+	alphaUV2Node = _addFirstProp(("Alpha_UseSecondaryUV",))
+	occlusionUV2Node = _addFirstProp(("Occlusion_UseSecondaryUV", "OcclusionMap_UseSecondaryUV"))
+	cavityUV2Node = _addFirstProp(("Cavity_UseSecondaryUV",))
+	makeUV2Node = any(n is not None for n in (alphaUV2Node, occlusionUV2Node, cavityUV2Node))
 	currentPos[0] += 300
 	nodeTree.links.new(imageNode.outputs["Color"],separateNode.inputs["Color"])
 	if makeUV2Node or useLegacyHairUV2Occlusion:
@@ -1311,13 +1284,11 @@ def newATOSNode (nodeTree,textureType,matInfo):
 			if occlusionUV2Node != None:
 				nodeTree.links.new(occlusionUV2Node.outputs["Value"],mixUVOCCNode.inputs[MIX_FACTOR_INPUT])
 			else:
-				if useLegacyHairUV2Occlusion:
-					mixUVOCCNode.inputs[MIX_FACTOR_INPUT].default_value = 1.0
+				mixUVOCCNode.inputs[MIX_FACTOR_INPUT].default_value = 1.0
 			currentPos[0] += 300
 			matInfo["aoNodeLayerGroup"].addMixLayer( mixUVOCCNode.outputs[MIX_RESULT_OUTPUT])
-		else:
-			if matInfo["gameName"] != "SF6":#SF6 uses occlusion channel for something else
-				matInfo["aoNodeLayerGroup"].addMixLayer(separateNode.outputs["Blue"])
+		elif matInfo["gameName"] != "SF6":#SF6 uses occlusion channel for something else
+			matInfo["aoNodeLayerGroup"].addMixLayer(separateNode.outputs["Blue"])
 		
 		if cavityUV2Node != None:
 			mixUVCavityNode = addMixColorNode(nodeTree.nodes, location = currentPos)
@@ -1326,9 +1297,8 @@ def newATOSNode (nodeTree,textureType,matInfo):
 			nodeTree.links.new(cavityUV2Node.outputs["Value"],mixUVCavityNode.inputs[MIX_FACTOR_INPUT])
 			currentPos[0] += 300
 			matInfo["cavityNodeLayerGroup"].addMixLayer(mixUVCavityNode.outputs[MIX_RESULT_OUTPUT])
-		else:
-			if textureType == "AlphaTranslucentOcclusionCavityMap":
-				matInfo["cavityNodeLayerGroup"].addMixLayer(imageNode.outputs["Alpha"])
+		elif textureType == "AlphaTranslucentOcclusionCavityMap":
+			matInfo["cavityNodeLayerGroup"].addMixLayer(imageNode.outputs["Alpha"])
 	else:
 		if not isMTOS and not isMaskAlpha and not "StitchMap" in matInfo["textureNodeDict"]:
 			matInfo["alphaSocket"] = separateNode.outputs["Red"]

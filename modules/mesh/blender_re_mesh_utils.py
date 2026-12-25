@@ -2,57 +2,15 @@ import base64
 import bpy
 import bmesh
 import json
-import math
 import time
 import numpy as np
-from .file_re_mesh import SIX_WEIGHT_MESH_FILE_VERSIONS, validatePragmataSourceIndices
-from .game_profile import ALL_PROFILES, DEFAULT_WEIGHT_PACKING
-from ..gen_functions import raiseError, raiseWarning
+from .file_re_mesh import (PRAG_COL_EXTRA, PRAG_COL_VESIZE, PRAG_COL_UNKN1,
+                           PRAG_COL_NVERTS, PRAG_COL_BLEND_HDR,
+                           assemblePragmataBlendAuxInfo)
+from ..gen_functions import raiseWarning
 
 # Vertex group / shape key name prefix used to tag imported blend shapes.
 SHAPEKEY_PREFIX = "SHAPEKEY_"
-
-
-# Game-specific weight packing settings, keyed by game name. Games that keep the
-# default packing are absent, and build variants (which report the retail name) are
-# skipped. Tuple layout: (maxWeightsPerVertex, maxWeightsPerVertexExtended,
-#                maxWeightedBones, padWithLastWeightIndex, extendedWeights)
-_GAME_PROFILES = {
-    gameProfile.name: gameProfile.weightPacking
-    for gameProfile in ALL_PROFILES
-    if (gameProfile.reportedName == gameProfile.name
-        and gameProfile.weightPacking != DEFAULT_WEIGHT_PACKING)
-}
-
-
-def _game_settings(gameName, meshVersion):
-    """Return the weight-packing settings 5-tuple for this game + mesh version."""
-    mw, mew, mb, pad, ext = _GAME_PROFILES.get(gameName, DEFAULT_WEIGHT_PACKING)
-    if meshVersion in SIX_WEIGHT_MESH_FILE_VERSIONS:
-        mw, mew, mb = 6, 12, 1024  # 6-weight packing always wins over game name
-    return mw, mew, mb, pad, ext
-
-
-# ---------------------------------------------------------------------------
-# Bone symmetry rules (table-driven replacement for the long L_/R_ if/elif)
-# ---------------------------------------------------------------------------
-_SYM_RULES = (
-    ("L_",  lambda n: "R" + n[1:]),
-    ("R_",  lambda n: "L" + n[1:]),
-    ("_L",  lambda n: n[:-1] + "R"),
-    ("_R",  lambda n: n[:-1] + "L"),
-)
-
-
-def _resolve_symmetry_bone_index(boneName: str, boneIndexDict: dict, allBoneNames: set) -> int:
-    """Return the bone index of the symmetric partner, or -1 if none exists."""
-    for prefix, maker in _SYM_RULES:
-        if boneName.startswith(prefix) or boneName.endswith(prefix):
-            symName = maker(boneName)
-            if symName in allBoneNames:
-                return boneIndexDict.get(symName, -1)
-            return -1
-    return boneIndexDict.get(boneName, -1)
 
 
 def triangulateMesh(mesh):
@@ -70,50 +28,6 @@ def triangulateMesh(mesh):
 	bm.free()
 
 
-def bounding_sphere_ritter(points):
-	"""Ritter's bounding sphere algorithm.
-	Input: points as (N, 3) numpy array.
-	Returns: (center_tuple, radius).
-
-	Every point must be measured against the center the previous point moved it to.
-	Measuring a whole batch against the pass's starting center makes the center
-	extrapolate away from the mesh once the radius outgrows a stale distance, and the
-	radius then runs away: it returned spheres hundreds of times the mesh size, and on
-	large meshes the radius overflowed the float32 header field on export.
-	"""
-	pts = np.asarray(points, dtype=np.float64)
-	n = len(pts)
-	if n == 0:
-		return (0.0, 0.0, 0.0), 0.0
-
-	# Initial guess: x = first point, y = farthest from x, z = farthest from y
-	x = pts[0]
-	y = pts[np.argmax(np.sum((pts - x) ** 2, axis=1))]
-	z = pts[np.argmax(np.sum((pts - y) ** 2, axis=1))]
-
-	centerX = (y[0] + z[0]) / 2.0
-	centerY = (y[1] + z[1]) / 2.0
-	centerZ = (y[2] + z[2]) / 2.0
-	radius = math.sqrt((y[0] - z[0]) ** 2 + (y[1] - z[1]) ** 2 + (y[2] - z[2]) ** 2) / 2.0
-
-	# Ritter iteration, sequential per point (a Python loop over the coordinates is
-	# cheaper than keeping NumPy temporaries per step)
-	for pointX, pointY, pointZ in pts.tolist():
-		deltaX = pointX - centerX
-		deltaY = pointY - centerY
-		deltaZ = pointZ - centerZ
-		distance = math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ)
-		if distance <= radius:
-			continue
-		radius = 0.5 * (radius + distance)
-		scale = (distance - radius) / distance
-		centerX += deltaX * scale
-		centerY += deltaY * scale
-		centerZ += deltaZ * scale
-
-	return (centerX, centerY, centerZ), radius
-
-
 def joinObjects(objList):
 	with bpy.context.temp_override(active_object=objList[0], selected_editable_objects=objList):
 		bpy.ops.object.join()
@@ -129,17 +43,6 @@ def createMaterialDict(materialNameList):
 			material.use_nodes = True
 		materialDict[materialName] = material
 	return materialDict
-
-
-def getCollection(collectionName, parentCollection=None, makeNew=False):
-	if makeNew or not bpy.data.collections.get(collectionName):
-		collection = bpy.data.collections.new(collectionName)
-		collectionName = collection.name
-		if parentCollection != None:
-			parentCollection.children.link(collection)
-		else:
-			bpy.context.scene.collection.children.link(collection)
-	return bpy.data.collections[collectionName]
 
 
 def findArmatureObjFromData(armatureData):
@@ -185,11 +88,6 @@ def _phase_reset():
 # typing-2 BlendTarget grouping).
 PRAG_ATTR_SRC = "pragmata_src_index"
 PRAG_ATTR_MAP = "pragmata_map"
-PRAG_COL_EXTRA = "pragmata_aux_extra"
-PRAG_COL_VESIZE = "pragmata_veSize"
-PRAG_COL_UNKN1 = "pragmata_unkn1"
-PRAG_COL_NVERTS = "pragmata_nverts"
-PRAG_COL_BLEND_HDR = "pragmata_blend_header"
 
 
 def _prag_set_int_attr(mesh, name, values):
@@ -387,63 +285,5 @@ def assemblePragmataBlendAux(targetCollection, parsedMesh, streamChunks):
 	if not streamChunks:
 		return None
 	col = _find_pragmata_collection(targetCollection)
-	weights, extras, auxes, maps, sources = zip(*streamChunks)
-	storedVertexCount = col.get(PRAG_COL_NVERTS) if col is not None else None
-	topologyValid, topologyError = validatePragmataSourceIndices(
-		sources,
-		storedVertexCount,
-	)
-	if not any(weights) and not any(extras) and not any(auxes):
-		return None
-	if not all(weights) or not all(extras):
-		print(
-			"Pragmata: missing weight/extra-weight attributes on some submeshes; "
-			"export will not write retail skinning streams"
-		)
-		return None
-	info = {
-		"weight": b"".join(weights),
-		"extraW": b"".join(extras),
-		"nverts": sum(len(w) // 16 for w in weights),
-		"topologyValid": topologyValid,
-		"topologyError": topologyError,
-	}
-	if all(auxes) and all(m is not None for m in maps):
-		extra = b""
-		if col is not None and PRAG_COL_EXTRA in col:
-			try:
-				extra = base64.b64decode(col[PRAG_COL_EXTRA], validate=True)
-			except Exception as err:
-				raiseError(
-					f"Pragmata collection property {PRAG_COL_EXTRA} is not valid base64 ({err}). "
-					"Re-import the mesh; refusing to invent a morph tail."
-				)
-		if extra:
-			info["aux"] = b"".join(auxes) + extra + b"".join(maps)
-			info["auxExtra"] = extra
-			info["map"] = b"".join(maps)
-		else:
-			print(
-				"Pragmata: missing aux extra blob on the mesh collection; "
-				"morph tail will not be written"
-			)
-	if col is not None:
-		if PRAG_COL_VESIZE in col:
-			info["veSize"] = int(col[PRAG_COL_VESIZE])
-		if PRAG_COL_UNKN1 in col:
-			info["unkn1"] = int(col[PRAG_COL_UNKN1])
-		if PRAG_COL_BLEND_HDR in col:
-			try:
-				info["blendHeader"] = json.loads(col[PRAG_COL_BLEND_HDR])
-			except Exception as err:
-				raiseWarning(
-					f"Pragmata collection property {PRAG_COL_BLEND_HDR} is not valid JSON ({err})"
-				)
-	parsedMesh.pragmataBlendAux = info
-	print(
-		f"Pragmata streams from Blender: weight={len(info['weight'])} "
-		f"extraW={len(info['extraW'])} aux={len(info.get('aux') or b'')} "
-		f"nverts={info['nverts']}"
-	)
-	return info
+	return assemblePragmataBlendAuxInfo(col, parsedMesh, streamChunks)
 

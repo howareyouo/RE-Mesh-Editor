@@ -25,6 +25,9 @@ IMPORT_MPLY = True
 # Large file I/O buffer (1MB) for 20-100MB mesh files
 MESH_IO_BUFFER_SIZE = 1024 * 1024
 
+import base64
+import json
+import math
 import numpy as np
 import os
 import struct
@@ -74,6 +77,13 @@ _PRAG_BS_HEADER = struct.Struct("<5Q")  # count, zero, mainOffset, hash, blendSh
 _PRAG_BS_DATA = struct.Struct("<HHIII4Q")  # targetCount, typing, unknFlag, padding1, padding2, + 4 data offsets
 _PRAG_BS_SUBENTRY = struct.Struct("<4I")  # startIdx, vertOffset, vertCount, paramUnkn3
 _PRAG_BS_TARGET = struct.Struct("<HHHBBQ")  # ssIndex, nSh, unkn0, subCount, unkn2, subRel
+
+# Collection custom property keys used to persist Pragmata typing-2 tail data on a .blend.
+PRAG_COL_EXTRA = "pragmata_aux_extra"
+PRAG_COL_VESIZE = "pragmata_veSize"
+PRAG_COL_UNKN1 = "pragmata_unkn1"
+PRAG_COL_NVERTS = "pragmata_nverts"
+PRAG_COL_BLEND_HDR = "pragmata_blend_header"
 
 
 
@@ -125,6 +135,50 @@ def setAABB(aabb, minValues, maxValues):
 	"""Fill an AABB's min/max corners from two (x, y, z) indexables."""
 	aabb.min.x, aabb.min.y, aabb.min.z = minValues[0], minValues[1], minValues[2]
 	aabb.max.x, aabb.max.y, aabb.max.z = maxValues[0], maxValues[1], maxValues[2]
+
+
+def bounding_sphere_ritter(points):
+	"""Ritter's bounding sphere algorithm.
+	Input: points as (N, 3) numpy array.
+	Returns: (center_tuple, radius).
+
+	Every point must be measured against the center the previous point moved it to.
+	Measuring a whole batch against the pass's starting center makes the center
+	extrapolate away from the mesh once the radius outgrows a stale distance, and the
+	radius then runs away: it returned spheres hundreds of times the mesh size, and on
+	large meshes the radius overflowed the float32 header field on export.
+	"""
+	pts = np.asarray(points, dtype=np.float64)
+	n = len(pts)
+	if n == 0:
+		return (0.0, 0.0, 0.0), 0.0
+
+	# Initial guess: x = first point, y = farthest from x, z = farthest from y
+	x = pts[0]
+	y = pts[np.argmax(np.sum((pts - x) ** 2, axis=1))]
+	z = pts[np.argmax(np.sum((pts - y) ** 2, axis=1))]
+
+	centerX = (y[0] + z[0]) / 2.0
+	centerY = (y[1] + z[1]) / 2.0
+	centerZ = (y[2] + z[2]) / 2.0
+	radius = math.sqrt((y[0] - z[0]) ** 2 + (y[1] - z[1]) ** 2 + (y[2] - z[2]) ** 2) / 2.0
+
+	# Ritter iteration, sequential per point (a Python loop over the coordinates is
+	# cheaper than keeping NumPy temporaries per step)
+	for pointX, pointY, pointZ in pts.tolist():
+		deltaX = pointX - centerX
+		deltaY = pointY - centerY
+		deltaZ = pointZ - centerZ
+		distance = math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ)
+		if distance <= radius:
+			continue
+		radius = 0.5 * (radius + distance)
+		scale = (distance - radius) / distance
+		centerX += deltaX * scale
+		centerY += deltaY * scale
+		centerZ += deltaZ * scale
+
+	return (centerX, centerY, centerZ), radius
 
 
 class MaterialSubdivision():
@@ -597,12 +651,12 @@ class ContentFlag(BinaryStruct):  # Short bitflag in header that determines what
 
 	def setBitFlag(self, hasUnknFlag16, hasUnknFlag10, hasUnknFlag8, hasGroupPivot, hasBlendShape,
 	               hasSkeleton, hasAABB):
-		flags = {"hasUnknFlag16": hasUnknFlag16, "hasUnknFlag10": hasUnknFlag10,
-		         "hasUnknFlag8": hasUnknFlag8, "hasGroupPivot": hasGroupPivot,
-		         "hasBlendShape": hasBlendShape, "hasSkeleton": hasSkeleton, "hasAABB": hasAABB}
+		# Parameters are ordered high-to-low flag; _CONTENT_FLAG_BITS is ordered by bit index.
+		values = (hasUnknFlag16, hasUnknFlag10, hasUnknFlag8, hasGroupPivot, hasBlendShape,
+		          hasSkeleton, hasAABB)
 		self.bitFlag = 0
-		for attr, bit in _CONTENT_FLAG_BITS:
-			if flags[attr]:
+		for (_, bit), value in zip(_CONTENT_FLAG_BITS, reversed(values)):
+			if value:
 				self.bitFlag = setBit(self.bitFlag, bit)
 		self.parseBitFlag()
 
@@ -1002,6 +1056,79 @@ def validatePragmataSourceIndices(sourceChunks, storedVertexCount):
 		)
 
 	return True, ""
+
+
+def assemblePragmataBlendAuxInfo(collectionProps, parsedMesh, streamChunks):
+	"""Pure version of assemblePragmataBlendAux: build pragmataBlendAux from a props mapping.
+
+	collectionProps is a plain mapping of collection custom properties (or None), i.e.
+	the properties of the Pragmata-bearing collection (Blender's ID custom property
+	collection also supports .get / `in` / [] directly, so an adapter can pass the found
+	collection object itself). Returns info (also assigned to parsedMesh.pragmataBlendAux)
+	or None on the early-out paths where the original did not set pragmataBlendAux.
+	"""
+	if not streamChunks:
+		return None
+	col = collectionProps
+	weights, extras, auxes, maps, sources = zip(*streamChunks)
+	storedVertexCount = col.get(PRAG_COL_NVERTS) if col is not None else None
+	topologyValid, topologyError = validatePragmataSourceIndices(
+		sources,
+		storedVertexCount,
+	)
+	if not any(weights) and not any(extras) and not any(auxes):
+		return None
+	if not all(weights) or not all(extras):
+		print(
+			"Pragmata: missing weight/extra-weight attributes on some submeshes; "
+			"export will not write retail skinning streams"
+		)
+		return None
+	info = {
+		"weight": b"".join(weights),
+		"extraW": b"".join(extras),
+		"nverts": sum(len(w) // 16 for w in weights),
+		"topologyValid": topologyValid,
+		"topologyError": topologyError,
+	}
+	if all(auxes) and all(m is not None for m in maps):
+		extra = b""
+		if col is not None and PRAG_COL_EXTRA in col:
+			try:
+				extra = base64.b64decode(col[PRAG_COL_EXTRA], validate=True)
+			except Exception as err:
+				raiseError(
+					f"Pragmata collection property {PRAG_COL_EXTRA} is not valid base64 ({err}). "
+					"Re-import the mesh; refusing to invent a morph tail."
+				)
+		if extra:
+			info["aux"] = b"".join(auxes) + extra + b"".join(maps)
+			info["auxExtra"] = extra
+			info["map"] = b"".join(maps)
+		else:
+			print(
+				"Pragmata: missing aux extra blob on the mesh collection; "
+				"morph tail will not be written"
+			)
+	if col is not None:
+		if PRAG_COL_VESIZE in col:
+			info["veSize"] = int(col[PRAG_COL_VESIZE])
+		if PRAG_COL_UNKN1 in col:
+			info["unkn1"] = int(col[PRAG_COL_UNKN1])
+		if PRAG_COL_BLEND_HDR in col:
+			try:
+				info["blendHeader"] = json.loads(col[PRAG_COL_BLEND_HDR])
+			except Exception as err:
+				raiseWarning(
+					f"Pragmata collection property {PRAG_COL_BLEND_HDR} is not valid JSON ({err})"
+				)
+	parsedMesh.pragmataBlendAux = info
+	print(
+		f"Pragmata streams from Blender: weight={len(info['weight'])} "
+		f"extraW={len(info['extraW'])} aux={len(info.get('aux') or b'')} "
+		f"nverts={info['nverts']}"
+	)
+	return info
 
 
 def _pragmataBlendShapeName(name):
@@ -2113,15 +2240,15 @@ def assembleMeshBuffers(parsedMesh, reMesh, version, sd, currentOffset, blendDel
 	reMesh.fileHeader.meshOffset = currentOffset
 	
 	reMesh.meshBufferHeader = MeshBufferHeader()
+	auxInfo = getattr(parsedMesh, "pragmataBlendAux", None) or {}
 	# Retail Pragmata extra-weight (type 7) is not Wilds' 7th-12th influences: it is a second
 	# index pack the face shader fetches. Blender cannot represent it as vertex groups, so
 	# reuse the streams persisted on the .blend (imported as vertex attributes).
 	if version == VERSION_PRAG:
-		auxInfo = getattr(parsedMesh, "pragmataBlendAux", None) or {}
 		nverts = vertexPosBuffer.tell() // 12
 		want = nverts * 16
-		vanWeight = auxInfo.get("weight") if auxInfo else None
-		vanExtra = auxInfo.get("extraW") if auxInfo else None
+		vanWeight = auxInfo.get("weight")
+		vanExtra = auxInfo.get("extraW")
 		if vanWeight and len(vanWeight) == want:
 			weightBuffer.close()
 			weightBuffer = BytesIO(vanWeight)
@@ -2156,9 +2283,8 @@ def assembleMeshBuffers(parsedMesh, reMesh, version, sd, currentOffset, blendDel
 	if version == VERSION_PRAG and blendDeltaBytes:
 		nverts = vertexPosBuffer.tell() // 12
 		declared = currentBufferOffset
-		auxInfo = getattr(parsedMesh, "pragmataBlendAux", None)
-		aux = (auxInfo or {}).get("aux") or b""
-		extra = (auxInfo or {}).get("auxExtra") or b""
+		aux = auxInfo.get("aux") or b""
+		extra = auxInfo.get("auxExtra") or b""
 		if not extra or len(aux) != nverts * 20 + len(extra):
 			raiseError(
 				"Pragmata face export requires imported morph aux/map streams on the .blend "
@@ -2498,13 +2624,11 @@ def writeMesh(reMeshFile, destination, versionIdentifier=None):
 	# An error mid-write (an out of range float in a header, say) must not leave the
 	# previously exported mesh truncated, so the target is only replaced on success.
 	tempPath = filepath + (b".tmp" if isinstance(filepath, bytes) else ".tmp")
-	file = openFileWrite(tempPath, MESH_IO_BUFFER_SIZE)
 	try:
-		reMeshFile.write(file, resolved.remapVersion)
-		file.close()
+		with openFileWrite(tempPath, MESH_IO_BUFFER_SIZE) as file:
+			reMeshFile.write(file, resolved.remapVersion)
 		os.replace(tempPath, filepath)
 	except BaseException:
-		file.close()
 		if os.path.exists(tempPath):
 			os.remove(tempPath)
 		raise

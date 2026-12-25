@@ -4,8 +4,8 @@
 # Every table below derives from the per-game rows in game_profile.py; edit that
 # module to add a game or change a game's versions.
 
-from .game_profile import (ALL_PROFILES,
-                           VERSION_DR, VERSION_MHWILDS, VERSION_MHS3,
+from .game_profile import (ALL_PROFILES, DEFAULT_WEIGHT_PACKING,
+                           VERSION_DR, VERSION_MHWILDS,
                            VERSION_ONI2, VERSION_PRAG,
                            VERSION_RE8, VERSION_RE9, VERSION_SF6,
                            profilesByFileVersion, profilesByInternalVersion, profilesByName)
@@ -76,3 +76,23 @@ SIX_WEIGHT_MESH_FILE_VERSIONS = frozenset(
 	gameProfile.meshFileVersion for gameProfile in profilesByFileVersion.values()
 	if gameProfile.sixWeight
 )
+
+
+def weightPackingFor(gameName, meshFileVersion):
+	"""Return the weight-packing settings 5-tuple for this game + mesh file version.
+
+	Layout: (maxWeightsPerVertex, maxWeightsPerVertexExtended, maxWeightedBones,
+	padWithLastWeightIndex, extendedWeights). Build variants (reportedName != name)
+	keep the default packing, and six-weight mesh file versions override the first
+	three entries with (6, 12, 1024) while preserving padWithLastWeightIndex and extendedWeights.
+	"""
+	gameProfile = profilesByName.get(gameName)
+	if (gameProfile is not None
+	        and gameProfile.reportedName == gameProfile.name
+	        and gameProfile.weightPacking != DEFAULT_WEIGHT_PACKING):
+		mw, mew, mb, pad, ext = gameProfile.weightPacking
+	else:
+		mw, mew, mb, pad, ext = DEFAULT_WEIGHT_PACKING
+	if meshFileVersion in SIX_WEIGHT_MESH_FILE_VERSIONS:
+		mw, mew, mb = 6, 12, 1024  # 6-weight packing always wins over game name
+	return mw, mew, mb, pad, ext

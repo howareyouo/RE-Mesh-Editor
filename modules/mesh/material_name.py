@@ -17,6 +17,7 @@
 import bpy
 
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 from ..naming import (getMaterialNameRenameError, parseREMeshObjectMaterialName,
                       planMaterialNameReplacement, replaceREMeshMaterialSuffix)
@@ -101,9 +102,9 @@ def iterMeshesUsingMaterialName(meshCollection, materialName):
 	Returns every mesh piece sharing the material, across all LOD collections and including
 	export-excluded meshes, so a rename can't leave stale names behind. The comparison is
 	case-insensitive."""
-	if meshCollection == None or materialName == "":
+	targetName = materialName.strip().lower()
+	if meshCollection is None or targetName == "":
 		return
-	targetName = materialName.lower()
 	for obj in iterExportableMeshObjects(meshCollection, includeExcluded = True):
 		if parseREMeshObjectMaterialName(obj.name).lower() == targetName:
 			yield obj
@@ -133,6 +134,7 @@ def renameMeshObjectsToMaterialName(meshObjList, newMaterialName):
 	return renamedObjList
 
 
+@dataclass(slots=True, eq=False)
 class MaterialRenameRequest:
 	"""One material rename, from whichever door it came.
 
@@ -146,19 +148,15 @@ class MaterialRenameRequest:
 	material follows the name it does carry, and it is put back when the rename is refused (see
 	restoreRefusedMaterialRename)."""
 
-	__slots__ = ("meshCollection", "mdfCollection", "oldMaterialName", "newMaterialName",
-	             "renamedMaterialObject", "previousObjectName")
-
-	def __init__(self, meshCollection = None, mdfCollection = None, oldMaterialName = "", newMaterialName = "",
-	             renamedMaterialObject = None, previousObjectName = None):
-		self.meshCollection = meshCollection
-		self.mdfCollection = mdfCollection
-		self.oldMaterialName = oldMaterialName
-		self.newMaterialName = newMaterialName
-		self.renamedMaterialObject = renamedMaterialObject
-		self.previousObjectName = previousObjectName
+	meshCollection: object = None
+	mdfCollection: object = None
+	oldMaterialName: str = ""
+	newMaterialName: str = ""
+	renamedMaterialObject: object = None
+	previousObjectName: object = None
 
 
+@dataclass(slots=True, eq=False)
 class MaterialRenameResult:
 	"""What a rename did, or why it didn't.
 
@@ -168,13 +166,14 @@ class MaterialRenameResult:
 	refused object was put back onto - it differs from the requested one when Blender had to
 	suffix it - or None when nothing had to be restored."""
 
-	__slots__ = ("renamedMeshObjects", "renamedMDFMaterialCount", "error", "restoredName")
+	renamedMeshObjects: list = field(default_factory=list)
+	renamedMDFMaterialCount: int = 0
+	error: object = None
+	restoredName: object = None
 
-	def __init__(self, renamedMeshObjects = None, renamedMDFMaterialCount = 0, error = None, restoredName = None):
-		self.renamedMeshObjects = renamedMeshObjects if renamedMeshObjects != None else []
-		self.renamedMDFMaterialCount = renamedMDFMaterialCount
-		self.error = error
-		self.restoredName = restoredName
+	def __post_init__(self):
+		if self.renamedMeshObjects is None:
+			self.renamedMeshObjects = []
 
 
 def restoreRefusedMaterialRename(request):
